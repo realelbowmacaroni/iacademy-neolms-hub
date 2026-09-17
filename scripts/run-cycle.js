@@ -136,8 +136,13 @@ async function main() {
     return;
   }
 
-  // 4. Notify + sync (stubs in Phase 0 — log only)
-  await discord.postNewItems(diff);
+  // 4. Notify + sync. Discord gets hydrated items (diff carries ids only).
+  const itemsById = new Map([
+    ...assignments.map((a) => [a.id, a]),
+    ...notifications.map((n) => [n.id, n]),
+    ...messages.map((m) => [m.id, m]),
+  ]);
+  await discord.postNewItems(diff, { itemsById });
   await notion.upsertItems(diff);
   console.log('Cycle complete.');
   closeDb();

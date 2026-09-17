@@ -1,20 +1,29 @@
 /**
- * Discord integration stub (Phase 0).
- * Diffs come from core — this package never scrapes directly.
+ * Discord integration (Phase 2).
+ * Cycle push path: run-cycle.js -> postNewItems(diff, { itemsById }) -> webhook.
+ * This package never scrapes LMS directly. On-demand reads go through core-client.js (bot).
  */
-async function postNewItems(diff) {
+const { postCycleToWebhook } = require('./webhook');
+
+async function postNewItems(diff, ctx = {}) {
   const count = (d) => d?.new?.length ?? d?.added?.length ?? 0;
   const summary = {
-    assignments: count(diff.assignments),
-    notifications: count(diff.notifications),
-    messages: count(diff.messages),
+    assignments: count(diff?.assignments),
+    notifications: count(diff?.notifications),
+    messages: count(diff?.messages),
   };
-  console.log(`[discord stub] would post: +${summary.assignments} assignments, +${summary.notifications} notifications, +${summary.messages} messages`);
-  if (!process.env.DISCORD_WEBHOOK_URL) {
-    console.log('[discord stub] DISCORD_WEBHOOK_URL not set — logging only.');
-    return { posted: false };
+  if (!diff || diff.hasNew === false) {
+    console.log('[discord] no new items — skipping post.');
+    return { posted: false, reason: 'no-new-items', summary };
   }
-  return { posted: false, reason: 'not implemented in Phase 0' };
+  try {
+    const result = await postCycleToWebhook(diff, ctx.itemsById);
+    return { ...result, summary };
+  } catch (e) {
+    // Fail-open: cache is already updated; don't fail the whole cycle on notify errors.
+    console.error(`[discord] post failed (continuing cycle): ${e.message}`);
+    return { posted: false, reason: 'exception', error: e.message, summary };
+  }
 }
 
 module.exports = { postNewItems };
