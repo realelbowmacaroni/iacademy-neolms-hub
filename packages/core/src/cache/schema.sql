@@ -1,0 +1,43 @@
+CREATE TABLE IF NOT EXISTS assignments (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL DEFAULT '',
+  course TEXT NOT NULL DEFAULT '',
+  due_at TEXT,
+  url TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'unknown',
+  scraped_at TEXT NOT NULL DEFAULT '',
+  hash TEXT NOT NULL DEFAULT '',
+  raw_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS notifications (
+  id TEXT PRIMARY KEY,
+  sender TEXT NOT NULL DEFAULT '',
+  subject TEXT NOT NULL DEFAULT '',
+  sent_at TEXT,
+  is_unread INTEGER NOT NULL DEFAULT 1,
+  url TEXT NOT NULL DEFAULT '',
+  body TEXT NOT NULL DEFAULT '',
+  scraped_at TEXT NOT NULL DEFAULT '',
+  hash TEXT NOT NULL DEFAULT '',
+  raw_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+  id TEXT PRIMARY KEY,
+  sender TEXT NOT NULL DEFAULT '',
+  class TEXT NOT NULL DEFAULT '',
+  subject TEXT NOT NULL DEFAULT '',
+  sent_at TEXT,
+  is_unread INTEGER NOT NULL DEFAULT 1,
+  url TEXT NOT NULL DEFAULT '',
+  body TEXT NOT NULL DEFAULT '',
+  scraped_at TEXT NOT NULL DEFAULT '',
+  hash TEXT NOT NULL DEFAULT '',
+  raw_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS sync_state (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL DEFAULT ''
+);

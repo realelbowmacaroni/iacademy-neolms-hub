@@ -1,0 +1,8 @@
+{
+  "name": "@lms-hub/notion",
+  "version": "0.1.0",
+  "description": "Notion DB sync integration (stub Phase 0)",
+  "type": "commonjs",
+  "main": "src/index.js",
+  "dependencies": {}
+}

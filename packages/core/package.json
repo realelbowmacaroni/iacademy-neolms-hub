@@ -1,0 +1,17 @@
+{
+  "name": "@lms-hub/core",
+  "version": "0.1.0",
+  "description": "Scraper + cache + internal API (source of truth)",
+  "type": "commonjs",
+  "main": "src/index.js",
+  "scripts": {
+    "api": "node src/api/server.js"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.10.0",
+    "dotenv": "^17.4.2",
+    "express": "^4.21.2",
+    "playwright": "^1.63.0",
+    "zod": "^3.23.8"
+  }
+}

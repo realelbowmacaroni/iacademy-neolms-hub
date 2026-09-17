@@ -1,0 +1,8 @@
+{
+  "name": "@lms-hub/discord",
+  "version": "0.1.0",
+  "description": "Discord bot/webhook integration (stub Phase 0)",
+  "type": "commonjs",
+  "main": "src/index.js",
+  "dependencies": {}
+}

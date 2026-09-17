@@ -1,0 +1,8 @@
+{
+  "name": "@lms-hub/mcp-server",
+  "version": "0.1.0",
+  "description": "Thin wrapper over core API, exposes MCP tools (stub Phase 0)",
+  "type": "commonjs",
+  "main": "src/index.js",
+  "dependencies": {}
+}

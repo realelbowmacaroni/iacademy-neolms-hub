@@ -1,0 +1,13 @@
+node_modules/
+npm-debug.log
+.git/
+.gitignore
+.env
+auth.json
+output/
+packages/core/data/
+*.db
+playwright-report/
+test-results/
+.DS_Store
+*.log

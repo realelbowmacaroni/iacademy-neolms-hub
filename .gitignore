@@ -1,0 +1,9 @@
+node_modules/
+output/
+auth.json
+.env
+playwright-report/
+test-results/
+packages/core/data/
+*.db
+.DS_Store

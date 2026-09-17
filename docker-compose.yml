@@ -1,0 +1,40 @@
+# LMS Hub — Proxmox / any Docker host
+# Usage on Proxmox (VM/LXC with Docker):
+#   1. copy project + create .env from .env.example
+#   2. docker compose up --build -d        # API on :3031
+#   3. docker compose run --rm core npm run cycle   # one-shot scrape -> diff
+#   4. cron/systemd for schedule (see below)
+#
+# Scheduled refresh example (host crontab, every 30 min):
+#   */30 * * * * cd /opt/lms-hub && docker compose run --rm core npm run cycle >> /var/log/lms-cycle.log 2>&1
+
+services:
+  core:
+    build: .
+    image: lms-hub-core:latest
+    container_name: lms-hub-core
+    env_file:
+      - .env
+    environment:
+      HOST: 0.0.0.0
+      CORE_API_PORT: 3031
+      # Keep DB + output inside mounted volumes so redeploys don't wipe cache
+      CACHE_PATH: /app/packages/core/data/cache.db
+      OUTPUT_DIR: /app/output
+      AUTH_FILE: /app/auth.json
+      HEADLESS: "true"
+    ports:
+      - "127.0.0.1:3031:3031"
+    volumes:
+      - ./packages/core/data:/app/packages/core/data
+      # auth.json must exist on host first (login once locally, then copy to server).
+      # If missing, container creates an empty dir — remove it and place the file.
+      - ./auth.json:/app/auth.json
+      - ./output:/app/output
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3031/status').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
