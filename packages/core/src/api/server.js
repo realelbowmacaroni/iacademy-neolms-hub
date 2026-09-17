@@ -8,8 +8,7 @@
 require('dotenv').config();
 const express = require('express');
 const { listAssessments, listNotifications, listInbox, status } = require('./routes');
-const { refreshCache } = require('../cache');
-const { normalizeAssignment, normalizeNotification, normalizeMessage } = require('../models');
+const { refreshCache, normalizeScraped } = require('../cache');
 const scraper = require('../scraper');
 
 const PORT = parseInt(process.env.CORE_API_PORT || '3031', 10);
@@ -20,7 +19,10 @@ function createServer() {
   app.use(express.json());
 
   app.get('/status', (req, res) => res.json(status()));
-  app.get('/assessments', (req, res) => res.json({ count: undefined, items: listAssessments() }));
+  app.get('/assessments', (req, res) => {
+    const items = listAssessments();
+    res.json({ count: items.length, items });
+  });
   app.get('/notifications', (req, res) => res.json({ items: listNotifications() }));
   app.get('/inbox', (req, res) => res.json({ items: listInbox() }));
 
@@ -31,25 +33,8 @@ function createServer() {
       const notifs = await scraper.scrapeNotifications().catch(() => ({ rows: [], details: [] }));
       const inbox = await scraper.scrapeInbox().catch(() => ({ rows: [], details: [] }));
 
-      const assignments = (assignmentsRaw.assignments || []).map((a) => {
-        try { return normalizeAssignment(a); } catch { return null; }
-      }).filter(Boolean);
-      const notifications = [
-        ...((notifs.rows || []).map((r) => { try { return normalizeNotification(r); } catch { return null; } })),
-        ...((notifs.details || []).map((r) => { try { return normalizeNotification(r); } catch { return null; } })),
-      ].filter(Boolean);
-      const messages = [
-        ...((inbox.rows || []).map((r) => { try { return normalizeMessage(r); } catch { return null; } })),
-        ...((inbox.details || []).map((r) => { try { return normalizeMessage(r); } catch { return null; } })),
-      ].filter(Boolean);
-
-      // Dedupe by id (details overlap rows)
-      const dedupe = (arr) => [...new Map(arr.map((x) => [x.id, x])).values()];
-      const diff = refreshCache({
-        assignments: dedupe(assignments),
-        notifications: dedupe(notifications),
-        messages: dedupe(messages),
-      });
+      // Shared normalize+dedupe (same as scripts/run-cycle.js). Todo excluded by design.
+      const diff = refreshCache(normalizeScraped({ assignmentsRaw, notifs, inbox }));
       void todo;
       res.json({ ok: true, diff });
     } catch (e) {

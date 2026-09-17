@@ -3,10 +3,11 @@
  * Diffs come from core — this package never scrapes directly.
  */
 async function postNewItems(diff) {
+  const count = (d) => d?.new?.length ?? d?.added?.length ?? 0;
   const summary = {
-    assignments: diff.assignments?.added?.length ?? 0,
-    notifications: diff.notifications?.added?.length ?? 0,
-    messages: diff.messages?.added?.length ?? 0,
+    assignments: count(diff.assignments),
+    notifications: count(diff.notifications),
+    messages: count(diff.messages),
   };
   console.log(`[discord stub] would post: +${summary.assignments} assignments, +${summary.notifications} notifications, +${summary.messages} messages`);
   if (!process.env.DISCORD_WEBHOOK_URL) {
