@@ -1,8 +1,0 @@
-{
-  "name": "@lms-hub/email",
-  "version": "0.1.0",
-  "description": "Inbound email parser, triggers cache refresh / notion sync (stub Phase 0)",
-  "type": "commonjs",
-  "main": "src/index.js",
-  "dependencies": {}
-}
