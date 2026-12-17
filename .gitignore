@@ -20,3 +20,8 @@ bin/
 *.test
 *.out
 coverage.html
+
+# Editor & local tooling
+.vscode/
+graphify-out/
+.graphify/
