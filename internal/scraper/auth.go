@@ -75,6 +75,81 @@ func (s *ChromeScraper) VerifySession(ctx context.Context) error {
 	return nil
 }
 
+// newAuthedSession opens a single headless Chromium context, attempts to reuse
+// saved cookies from cfg.AuthFile at /user_dashboard, and if the session is
+// missing or expired:
+//   - automatically re-authenticates headlessly when credentials are configured,
+//     persisting refreshed cookies to cfg.AuthFile, or
+//   - returns ErrSessionExpired when credentials are not configured.
+//
+// Once authenticated and on /user_dashboard, it enables the ReadOnlyPolicy CDP guard.
+func (s *ChromeScraper) newAuthedSession(ctx context.Context) (context.Context, func(), error) {
+	browserCtx, cleanup, err := s.newBrowserContext(ctx, false)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	authed := false
+	if cookies, loadErr := loadCookies(s.cfg.AuthFile); loadErr == nil {
+		verifyCtx, cancel := context.WithTimeout(browserCtx, defaultVerifyTimeout)
+		if setErr := loadBrowserCookies(verifyCtx, cookies); setErr == nil {
+			dashboardURL := s.cfg.NEOBaseURL + "/user_dashboard"
+			navErr := chromedp.Do(verifyCtx,
+				chromedp.Navigate(dashboardURL),
+				chromedp.WaitReady(chromedp.CSS("body")),
+				chromedp.Sleep(1500*time.Millisecond),
+			)
+			if navErr == nil {
+				if ok, _, checkErr := checkPageLoggedIn(verifyCtx); checkErr == nil && ok {
+					authed = true
+				}
+			}
+		}
+		cancel()
+	}
+
+	if !authed {
+		if s.cfg.ValidateCredentials() != nil {
+			cleanup()
+			return nil, nil, ErrSessionExpired
+		}
+		if s.logf != nil {
+			s.logf("saved session missing or expired; re-authenticating headlessly")
+		}
+		if err := s.performHeadlessLogin(browserCtx, defaultHeadlessStepTimeout); err != nil {
+			cleanup()
+			return nil, nil, fmt.Errorf("auto re-login: %w", err)
+		}
+		if err := s.saveBrowserCookies(browserCtx); err != nil {
+			cleanup()
+			return nil, nil, err
+		}
+		// Ensure we are positioned on /user_dashboard for subsequent discovery.
+		dashCtx, cancel := context.WithTimeout(browserCtx, defaultHeadlessStepTimeout)
+		curURL, _ := chromedp.Run(dashCtx, chromedp.Location())
+		if !strings.Contains(strings.ToLower(curURL), "/user_dashboard") {
+			dashboardURL := s.cfg.NEOBaseURL + "/user_dashboard"
+			err = chromedp.Do(dashCtx,
+				chromedp.Navigate(dashboardURL),
+				chromedp.WaitReady(chromedp.CSS("body")),
+				chromedp.Sleep(1500*time.Millisecond),
+			)
+		}
+		cancel()
+		if err != nil {
+			cleanup()
+			return nil, nil, fmt.Errorf("navigate to dashboard after re-login: %w", err)
+		}
+	}
+
+	if err := s.enableReadOnlyGuard(browserCtx); err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+
+	return browserCtx, cleanup, nil
+}
+
 // Login establishes an authenticated NEO LMS session and saves cookies to cfg.AuthFile.
 func (s *ChromeScraper) Login(ctx context.Context, opts LoginOptions) error {
 	if !opts.Fresh {
@@ -163,9 +238,22 @@ func (s *ChromeScraper) loginHeadless(ctx context.Context, timeout time.Duration
 		stepTimeout = defaultHeadlessStepTimeout
 	}
 
+	if err := s.performHeadlessLogin(browserCtx, stepTimeout); err != nil {
+		return err
+	}
+
+	// Enable ReadOnlyPolicy guard now that login has completed.
+	if err := s.enableReadOnlyGuard(browserCtx); err != nil {
+		return err
+	}
+
+	return s.saveBrowserCookies(browserCtx)
+}
+
+func (s *ChromeScraper) performHeadlessLogin(browserCtx context.Context, stepTimeout time.Duration) error {
 	// 1. Open base URL.
 	stepCtx, cancel := context.WithTimeout(browserCtx, stepTimeout)
-	err = chromedp.Do(stepCtx,
+	err := chromedp.Do(stepCtx,
 		chromedp.Navigate(s.cfg.NEOBaseURL),
 		chromedp.WaitReady(chromedp.CSS("body")),
 	)
@@ -281,13 +369,7 @@ func (s *ChromeScraper) loginHeadless(ctx context.Context, timeout time.Duration
 			return fmt.Errorf("login did not reach authenticated dashboard (current URL: %s)", currentURL)
 		}
 	}
-
-	// Enable ReadOnlyPolicy guard now that login has completed.
-	if err := s.enableReadOnlyGuard(browserCtx); err != nil {
-		return err
-	}
-
-	return s.saveBrowserCookies(browserCtx)
+	return nil
 }
 
 func (s *ChromeScraper) saveBrowserCookies(browserCtx context.Context) error {

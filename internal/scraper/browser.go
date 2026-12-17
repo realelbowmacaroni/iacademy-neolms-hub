@@ -4,23 +4,32 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net/http"
+	"net/http/cookiejar"
+	"net/url"
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/chromedp/cdproto/fetch"
 	"github.com/chromedp/cdproto/network"
+	"github.com/chromedp/cdproto/storage"
 	"github.com/chromedp/chromedp"
 
 	"github.com/realelbowmacaroni/iacademy-neolms-hub/internal/config"
 	"github.com/realelbowmacaroni/iacademy-neolms-hub/internal/model"
+	"github.com/realelbowmacaroni/iacademy-neolms-hub/internal/repository"
 )
 
 const (
 	defaultViewportWidth  = 1366
 	defaultViewportHeight = 768
 	defaultUserAgent      = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	maxDownloadBytes      = 100 * 1024 * 1024 // 100 MB safety cap
+	defaultDownloadTimeout = 60 * time.Second
 )
 
 var chromiumFallbackNames = []string{
@@ -33,9 +42,10 @@ var chromiumFallbackNames = []string{
 
 // ChromeScraper implements Scraper using chromedp driving a local Chromium binary.
 type ChromeScraper struct {
-	cfg    *config.Config
-	policy *model.ReadOnlyPolicy
-	logf   func(string, ...any)
+	cfg       *config.Config
+	policy    *model.ReadOnlyPolicy
+	blobStore repository.BlobStore
+	logf      func(string, ...any)
 }
 
 // Compile-time check that ChromeScraper satisfies Scraper.
@@ -53,10 +63,40 @@ func NewChromeScraper(cfg *config.Config) (*ChromeScraper, error) {
 	}, nil
 }
 
+// SetBlobStore configures the optional content-addressed BlobStore used to persist
+// downloaded FlowPaper PDFs and inline section images.
+func (s *ChromeScraper) SetBlobStore(store repository.BlobStore) {
+	s.blobStore = store
+}
+
 // ScrapeAll performs a full read-only scrape of NEO LMS.
-// Blocks 2-3 will implement course, lesson, document, and assessment extraction.
-func (s *ChromeScraper) ScrapeAll(_ context.Context) (model.Snapshot, error) {
-	return model.Snapshot{}, ErrNotImplemented
+// Currently delegates to ScrapeLessons (Block 3 will add unified assessments).
+func (s *ChromeScraper) ScrapeAll(ctx context.Context) (model.Snapshot, error) {
+	return s.ScrapeLessons(ctx, ScrapeOptions{})
+}
+
+// resolveURL resolves rawHref against the scraper's configured NEOBaseURL.
+func (s *ChromeScraper) resolveURL(rawHref string) string {
+	return resolveRelativeURL(s.cfg.NEOBaseURL, rawHref)
+}
+
+func resolveRelativeURL(baseURL, rawHref string) string {
+	trimmed := strings.TrimSpace(rawHref)
+	if trimmed == "" {
+		return ""
+	}
+	ref, err := url.Parse(trimmed)
+	if err != nil {
+		return trimmed
+	}
+	if ref.IsAbs() {
+		return ref.String()
+	}
+	base, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return trimmed
+	}
+	return base.ResolveReference(ref).String()
 }
 
 // resolveChromiumBin locates an executable Chromium binary, preferring the
@@ -192,4 +232,107 @@ func handlePausedRequest(
 		return onFail(ev.RequestID, network.ErrorReasonBlockedByClient, reason)
 	}
 	return onContinue(ev.RequestID)
+}
+
+// downloadWithCookies performs a read-only HTTP GET for fileURL using the
+// browser's current cookies, capped at maxDownloadBytes (100 MB).
+func (s *ChromeScraper) downloadWithCookies(ctx context.Context, browserCtx context.Context, fileURL string) ([]byte, string, error) {
+	absURL := s.resolveURL(fileURL)
+	parsed, err := url.Parse(absURL)
+	if err != nil {
+		return nil, "", fmt.Errorf("parse download URL %q: %w", fileURL, err)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return nil, "", fmt.Errorf("unsupported download URL scheme %q", parsed.Scheme)
+	}
+	if s.policy != nil {
+		if allowed, reason := s.policy.AllowRequest(http.MethodGet, absURL); !allowed {
+			return nil, "", fmt.Errorf("read-only policy blocked download %s: %s", absURL, reason)
+		}
+	}
+
+	cookieCtx, cookieCancel := context.WithTimeout(browserCtx, 10*time.Second)
+	res, err := chromedp.Call(cookieCtx, storage.GetCookies, storage.GetCookiesParams{})
+	cookieCancel()
+	if err != nil {
+		return nil, "", fmt.Errorf("read browser cookies for download: %w", err)
+	}
+
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		return nil, "", fmt.Errorf("create cookie jar: %w", err)
+	}
+
+	// Group cookies by synthetic scheme+host URL so net/http attaches them accurately.
+	byOrigin := make(map[string][]*http.Cookie)
+	for _, c := range res.Cookies {
+		if c == nil || c.Name == "" || c.Domain == "" {
+			continue
+		}
+		host := strings.TrimPrefix(c.Domain, ".")
+		cScheme := "https"
+		if !c.Secure && parsed.Scheme == "http" {
+			cScheme = "http"
+		}
+		origin := cScheme + "://" + host + "/"
+		byOrigin[origin] = append(byOrigin[origin], &http.Cookie{
+			Name:     c.Name,
+			Value:    c.Value,
+			Path:     c.Path,
+			Domain:   c.Domain,
+			Secure:   c.Secure,
+			HttpOnly: c.HTTPOnly,
+		})
+	}
+	for origin, list := range byOrigin {
+		if u, parseErr := url.Parse(origin); parseErr == nil {
+			jar.SetCookies(u, list)
+		}
+	}
+
+	dlCtx, dlCancel := context.WithTimeout(ctx, defaultDownloadTimeout)
+	defer dlCancel()
+
+	client := &http.Client{
+		Jar:     jar,
+		Timeout: defaultDownloadTimeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			sc := strings.ToLower(req.URL.Scheme)
+			if sc != "http" && sc != "https" {
+				return fmt.Errorf("blocked redirect to scheme %q", req.URL.Scheme)
+			}
+			return nil
+		},
+	}
+
+	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, absURL, nil)
+	if err != nil {
+		return nil, "", fmt.Errorf("build download request: %w", err)
+	}
+	req.Header.Set("User-Agent", defaultUserAgent)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, "", fmt.Errorf("download %s: %w", absURL, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, "", fmt.Errorf("download %s: HTTP %d %s", absURL, resp.StatusCode, resp.Status)
+	}
+
+	limited := io.LimitReader(resp.Body, maxDownloadBytes+1)
+	data, err := io.ReadAll(limited)
+	if err != nil {
+		return nil, "", fmt.Errorf("read download body %s: %w", absURL, err)
+	}
+	if len(data) > maxDownloadBytes {
+		return nil, "", fmt.Errorf("download %s exceeded %d byte safety cap", absURL, maxDownloadBytes)
+	}
+
+	return data, resp.Header.Get("Content-Type"), nil
 }
