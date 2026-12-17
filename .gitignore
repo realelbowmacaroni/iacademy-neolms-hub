@@ -1,9 +1,22 @@
-node_modules/
-output/
-auth.json
+# Secrets & local environment
 .env
-playwright-report/
-test-results/
-packages/core/data/
+.env.*
+!.env.example
+auth.json
+
+# Runtime data, scraped artifacts, and local databases
+data/
+output/
+bin/
 *.db
-.DS_Store
+*.log
+
+# Go build & test artifacts
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.html
