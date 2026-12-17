@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/realelbowmacaroni/iacademy-neolms-hub/internal/model"
 )
@@ -84,9 +85,14 @@ func TestExtractFlowPaperPDFURL(t *testing.T) {
 			want:   "https://example.neolms.com/files/67890/lecture.pdf?lmsauth=xyz",
 		},
 		{
-			name:   "fallback /files/ path without PDFFile key",
-			script: `loadDocument('/files/999/handout.pdf?lmsauth=abc');`,
-			want:   "/files/999/handout.pdf?lmsauth=abc",
+			name:   "fallback /files/ path with parentheses in PDF filename",
+			script: `loadDocument('/files/999/Week_01_(Slides).pdf?lmsauth=abc');`,
+			want:   "/files/999/Week_01_(Slides).pdf?lmsauth=abc",
+		},
+		{
+			name:   "non-PDF /files/ stylesheet is ignored",
+			script: `var theme = '/files/999/custom_stylesheet_user_theme.css';`,
+			want:   "",
 		},
 		{
 			name:   "unrelated script returns empty",
@@ -101,6 +107,18 @@ func TestExtractFlowPaperPDFURL(t *testing.T) {
 				t.Errorf("ExtractFlowPaperPDFURL() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestExtractFlowPaperPDFURLFromScriptsSkipsDecoy(t *testing.T) {
+	scripts := []string{
+		`window.__theme = '/files/999/custom_stylesheet_user_theme.css';`,
+		`var other = '/files/888/decoy.pdf?lmsauth=old';`,
+		`$('#documentViewer').FlowPaperViewer({ config: { PDFFile: '/files/12345/Lecture_(01).pdf?lmsauth=real' } });`,
+	}
+	want := "/files/12345/Lecture_(01).pdf?lmsauth=real"
+	if got := ExtractFlowPaperPDFURLFromScripts(scripts); got != want {
+		t.Errorf("ExtractFlowPaperPDFURLFromScripts() = %q, want %q", got, want)
 	}
 }
 
@@ -270,5 +288,32 @@ func TestDetectSessionRedirect(t *testing.T) {
 	}
 	if err := detectSessionRedirect("https://example.neolms.com/student_lessons/list/12345"); err != nil {
 		t.Errorf("expected nil for valid lessons list URL, got %v", err)
+	}
+}
+
+func TestSelectTargetCoursesCompletedFallback(t *testing.T) {
+	now := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+	active := []model.Course{
+		{ID: "1001", RawTitle: "CS101-COURSE-Term2-SY25-26", IsActive: true},
+		{ID: "1002", RawTitle: "IT202-COURSE-Term2-SY25-26", IsActive: true},
+	}
+	resolve := func(p string) string { return "https://example.neolms.com" + p }
+
+	// Explicit active course returns the discovered entry.
+	got := selectTargetCourses(active, ScrapeOptions{CourseID: "1002"}, resolve, now)
+	if len(got) != 1 || got[0].ID != "1002" || !got[0].IsActive {
+		t.Fatalf("active match = %+v, want active course 1002", got)
+	}
+
+	// Explicit completed/archived course synthesizes an inactive Course entry.
+	got = selectTargetCourses(active, ScrapeOptions{CourseID: "9999"}, resolve, now)
+	if len(got) != 1 || got[0].ID != "9999" || got[0].IsActive || got[0].URL != "https://example.neolms.com/student_class/show/9999" {
+		t.Fatalf("completed fallback = %+v, want synthesized inactive course 9999", got)
+	}
+
+	// MaxCourses caps active list when CourseID is unset.
+	got = selectTargetCourses(active, ScrapeOptions{MaxCourses: 1}, resolve, now)
+	if len(got) != 1 || got[0].ID != "1001" {
+		t.Fatalf("max courses = %+v, want 1 course", got)
 	}
 }

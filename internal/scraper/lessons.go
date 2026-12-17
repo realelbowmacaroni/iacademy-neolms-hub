@@ -29,7 +29,7 @@ var ErrPasswordChangeRequired = errors.New("NEO LMS redirected to /change_passwo
 var (
 	assessmentRedirectRe = regexp.MustCompile(`(?i)/student_(quiz|dropbox|freeform|offline)_assignment/show/(\d+)`)
 	flowPaperPDFFileRe   = regexp.MustCompile(`(?i)PDFFile\s*[:=]\s*['"]([^'"]+)['"]`)
-	neoFilesPathRe       = regexp.MustCompile(`(?i)(?:https?://[^'"\s)]+)?(/files/(\d+)/[^'"\s)]+)`)
+	neoFilesPDFRe        = regexp.MustCompile(`(?i)(?:https?://[^'"\s<>]+)?(/files/(\d+)/[^'"\s<>]+?\.pdf(?:\?[^'"\s<>]*)?)`)
 	pageCountSlashRe     = regexp.MustCompile(`/\s*(\d+)`)
 	digitsRe             = regexp.MustCompile(`\d+`)
 	multiNewlineRe       = regexp.MustCompile(`\n{3,}`)
@@ -73,23 +73,7 @@ func (s *ChromeScraper) ScrapeLessons(ctx context.Context, opts ScrapeOptions) (
 		return snap, err
 	}
 
-	// Filter by optional CourseID.
-	if targetID := strings.TrimSpace(opts.CourseID); targetID != "" {
-		var filtered []model.Course
-		for _, c := range courses {
-			if c.ID == targetID {
-				filtered = append(filtered, c)
-			}
-		}
-		if len(filtered) == 0 {
-			return snap, fmt.Errorf("course %q not found in enrolled courses", targetID)
-		}
-		courses = filtered
-	}
-	if opts.MaxCourses > 0 && len(courses) > opts.MaxCourses {
-		courses = courses[:opts.MaxCourses]
-	}
-
+	courses = selectTargetCourses(courses, opts, s.resolveURL, time.Now().UTC())
 	snap.Courses = courses
 
 	for _, course := range courses {
@@ -325,11 +309,8 @@ func (s *ChromeScraper) scrapeLessonSections(
 		if page.HasFlowPaper {
 			sec.ContentKind = model.ContentKindFlowPaperPDF
 			var pdfURL string
-			for _, sc := range page.Scripts {
-				if found := ExtractFlowPaperPDFURL(sc); found != "" {
-					pdfURL = s.resolveURL(found)
-					break
-				}
+			if found := ExtractFlowPaperPDFURLFromScripts(page.Scripts); found != "" {
+				pdfURL = s.resolveURL(found)
 			}
 			if pdfURL != "" {
 				neoFileID, filename := parseNEOFileInfo(pdfURL)
@@ -445,11 +426,27 @@ func (s *ChromeScraper) loadSectionPage(browserCtx context.Context, targetURL st
 
 		const scripts = [];
 		if (hasFlowPaper) {
+			const seenScripts = new Set();
+			const addScript = (sc) => {
+				if (!sc || seenScripts.has(sc)) return;
+				const txt = sc.textContent || '';
+				if (!txt) return;
+				seenScripts.add(sc);
+				scripts.push(txt);
+			};
+			// Prioritize inline scripts inside the FlowPaper viewer wrapper/container.
+			for (const sc of document.querySelectorAll('.flowpaper_viewer_wrap script, .flowpaper_viewer_container script')) {
+				addScript(sc);
+			}
+			// Next, any script on the page mentioning PDFFile.
 			for (const sc of document.querySelectorAll('script')) {
 				const txt = sc.textContent || '';
-				if (txt.includes('PDFFile') || txt.includes('/files/')) {
-					scripts.push(txt);
-				}
+				if (txt.includes('PDFFile')) addScript(sc);
+			}
+			// Finally, any script mentioning /files/ and .pdf as fallback.
+			for (const sc of document.querySelectorAll('script')) {
+				const txt = sc.textContent || '';
+				if (txt.includes('/files/') && txt.toLowerCase().includes('.pdf')) addScript(sc);
 			}
 		}
 
@@ -482,6 +479,37 @@ func (s *ChromeScraper) loadSectionPage(browserCtx context.Context, targetURL st
 	return page, nil
 }
 
+// selectTargetCourses filters discovered courses by ScrapeOptions. If
+// opts.CourseID is explicitly set and not present in the active enrolled list
+// (e.g. a completed/previously-enrolled course), it synthesizes an inactive
+// Course entry so --course=<id> works for archived courses too.
+func selectTargetCourses(
+	courses []model.Course,
+	opts ScrapeOptions,
+	resolveURL func(string) string,
+	now time.Time,
+) []model.Course {
+	if targetID := strings.TrimSpace(opts.CourseID); targetID != "" {
+		for _, c := range courses {
+			if c.ID == targetID {
+				return []model.Course{c}
+			}
+		}
+		return []model.Course{
+			{
+				ID:            targetID,
+				URL:           resolveURL("/student_class/show/" + targetID),
+				IsActive:      false,
+				LastScrapedAt: now,
+			},
+		}
+	}
+	if opts.MaxCourses > 0 && len(courses) > opts.MaxCourses {
+		return courses[:opts.MaxCourses]
+	}
+	return courses
+}
+
 // ClassifyAssessmentRedirect reports whether rawURL is a NEO LMS assessment
 // detail page (/student_(quiz|dropbox|freeform|offline)_assignment/show/<id>).
 func ClassifyAssessmentRedirect(rawURL string) (model.AssessmentKind, string, bool) {
@@ -503,14 +531,26 @@ func ClassifyAssessmentRedirect(rawURL string) (model.AssessmentKind, string, bo
 	}
 }
 
-// ExtractFlowPaperPDFURL extracts the underlying PDF URL from an inline
-// FlowPaper <script> block (matching PDFFile or /files/<id>/<name>...).
+// ExtractFlowPaperPDFURL extracts the underlying PDF URL from a single inline
+// FlowPaper <script> block (preferring PDFFile, falling back to /files/...pdf).
 func ExtractFlowPaperPDFURL(script string) string {
-	if m := flowPaperPDFFileRe.FindStringSubmatch(script); len(m) >= 2 {
-		return strings.TrimSpace(html.UnescapeString(m[1]))
+	return ExtractFlowPaperPDFURLFromScripts([]string{script})
+}
+
+// ExtractFlowPaperPDFURLFromScripts searches a list of inline <script> blocks
+// for a FlowPaper PDF URL, doing a full first pass for explicit PDFFile entries
+// before falling back to /files/<id>/...pdf URLs so decoy /files/ assets (such
+// as theme stylesheets) never shadow the real FlowPaper PDF.
+func ExtractFlowPaperPDFURLFromScripts(scripts []string) string {
+	for _, script := range scripts {
+		if m := flowPaperPDFFileRe.FindStringSubmatch(script); len(m) >= 2 {
+			return strings.TrimSpace(html.UnescapeString(m[1]))
+		}
 	}
-	if m := neoFilesPathRe.FindStringSubmatch(script); len(m) >= 2 {
-		return strings.TrimSpace(html.UnescapeString(m[1]))
+	for _, script := range scripts {
+		if m := neoFilesPDFRe.FindStringSubmatch(script); len(m) >= 2 {
+			return strings.TrimSpace(html.UnescapeString(m[1]))
+		}
 	}
 	return ""
 }
