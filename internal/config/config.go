@@ -96,6 +96,8 @@ func (c *Config) ValidateFor(subcommand string) error {
 		require("NEO_BASE_URL", c.NEOBaseURL)
 		require("AUTH_FILE", c.AuthFile)
 		require("PDF_DIR", c.PDFDir)
+	case "migrate":
+		require("DATABASE_URL", c.DatabaseURL)
 	case "serve":
 		require("NEO_BASE_URL", c.NEOBaseURL)
 		require("AUTH_FILE", c.AuthFile)

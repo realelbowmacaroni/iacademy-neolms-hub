@@ -36,6 +36,8 @@ func main() {
 		err = runLogin(ctx, args)
 	case "sync-once":
 		err = runSyncOnce(ctx, args)
+	case "migrate":
+		err = runMigrate(ctx, args)
 	case "serve":
 		err = runServe(ctx, args)
 	case "-h", "--help", "help":
@@ -119,6 +121,20 @@ func runSyncOnce(ctx context.Context, args []string) error {
 		return fmt.Errorf("init sync service: %w", err)
 	}
 
+	if cfg.DatabaseURL != "" {
+		repo, dbErr := repository.NewPostgresRepo(ctx, cfg.DatabaseURL)
+		if dbErr != nil {
+			return fmt.Errorf("connect postgres: %w", dbErr)
+		}
+		defer repo.Close()
+		if migErr := repo.Migrate(ctx); migErr != nil {
+			return fmt.Errorf("migrate postgres: %w", migErr)
+		}
+		svc.SetStore(repo)
+	} else {
+		log.Printf("DATABASE_URL not set; running sync-once without PostgreSQL cache persistence")
+	}
+
 	res, err := svc.SyncOnce(ctx, scraper.ScrapeOptions{
 		CourseID:        *courseID,
 		MaxLessons:      *limit,
@@ -148,6 +164,34 @@ func runSyncOnce(ctx context.Context, args []string) error {
 		res.Duration.Round(100*time.Millisecond),
 		len(snap.Courses), len(snap.Lessons), len(snap.Sections), len(snap.Documents),
 		storedPDFs, storedImages, cfg.PDFDir, len(snap.Assessments), res.Summary.TotalChanges())
+	return nil
+}
+
+func runMigrate(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("migrate", flag.ExitOnError)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg, err := config.Load()
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+	if err := cfg.ValidateFor("migrate"); err != nil {
+		return err
+	}
+
+	repo, err := repository.NewPostgresRepo(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return fmt.Errorf("connect postgres: %w", err)
+	}
+	defer repo.Close()
+
+	if err := repo.Migrate(ctx); err != nil {
+		return fmt.Errorf("migrate postgres: %w", err)
+	}
+
+	log.Printf("PostgreSQL migrations up to date")
 	return nil
 }
 
@@ -181,6 +225,7 @@ Commands:
   login [--headed] [--fresh]             Authenticate with NEO LMS and persist session cookies to AUTH_FILE
   sync-once [--course=<id>] [--limit=<n>] [--assessments-limit=<n>] [--skip-lessons] [--skip-assessments]
                                          Run a single read-only scrape and diff cycle
+  migrate                                Apply embedded SQL migrations to DATABASE_URL
   serve                                  Start the HTTP API, MCP server, and background scheduler
 `)
 }
