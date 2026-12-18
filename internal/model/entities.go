@@ -22,6 +22,7 @@ const (
 	DocumentSourceFlowPaperPDF DocumentSource = "flowpaper_pdf"
 	DocumentSourceHTMLLink     DocumentSource = "html_link"
 	DocumentSourceInlineFile   DocumentSource = "inline_file"
+	DocumentSourceInlineImage  DocumentSource = "inline_image"
 )
 
 // AssessmentKind identifies the NEO LMS assessment subtype.
@@ -83,19 +84,21 @@ type Lesson struct {
 
 // LessonSection is a second-level section page within a Lesson.
 type LessonSection struct {
-	ID                 string          `json:"id"`
-	LessonID           string          `json:"lesson_id"`
-	Title              string          `json:"title"`
-	Position           int             `json:"position"`
-	URL                string          `json:"url"`
-	ContentKind        ContentKind     `json:"content_kind"`
-	LinkedAssessmentID string          `json:"linked_assessment_id,omitempty"`
-	BodyMarkdown       string          `json:"body_markdown,omitempty"`
-	Links              []Link          `json:"links,omitempty"`
-	ContentHash        string          `json:"content_hash,omitempty"`
-	RawJSON            json.RawMessage `json:"raw_json,omitempty"`
-	FirstSeenAt        time.Time       `json:"first_seen_at,omitempty"`
-	LastScrapedAt      time.Time       `json:"last_scraped_at,omitempty"`
+	ID                   string          `json:"id"`
+	LessonID             string          `json:"lesson_id"`
+	Title                string          `json:"title"`
+	Position             int             `json:"position"`
+	URL                  string          `json:"url"`
+	ContentKind          ContentKind     `json:"content_kind"`
+	LinkedAssessmentID   string          `json:"linked_assessment_id,omitempty"`
+	BodyMarkdown         string          `json:"body_markdown,omitempty"`
+	Links                []Link          `json:"links,omitempty"`
+	CoverImageURL        string          `json:"cover_image_url,omitempty"`
+	CoverImageStorageKey string          `json:"cover_image_storage_key,omitempty"`
+	ContentHash          string          `json:"content_hash,omitempty"`
+	RawJSON              json.RawMessage `json:"raw_json,omitempty"`
+	FirstSeenAt          time.Time       `json:"first_seen_at,omitempty"`
+	LastScrapedAt        time.Time       `json:"last_scraped_at,omitempty"`
 }
 
 // LessonDocument is a file or embedded PDF attached to a LessonSection.

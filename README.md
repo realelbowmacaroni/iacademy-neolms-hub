@@ -1,149 +1,148 @@
-# LMS Hub
+# iacademy-neolms-hub
 
-Personal automation around a Node.js LMS webscraper. The LMS has no public API, so this pulls pending assessments, notifications, and inbox messages, keeps a shared cache as source of truth, and notifies only on changes.
+A **read-only** Go service that scrapes course lessons, FlowPaper PDFs, and assessments from iACADEMY's NEO LMS into an unmodified PostgreSQL cache, syncs changes non-destructively to Notion via a pluggable `SyncSink`, and exposes a private internal HTTP API (Tailscale) plus a publicly reachable Model Context Protocol (`/mcp`) server over Cloudflare Tunnel.
 
-## Goals
+> **Scope:** Courses, 2-level lessons/sections, FlowPaper PDFs/inline images, and all 4 assessment types (`dropbox`, `freeform`, `offline`, `quiz`). Grades and announcements are intentionally out of scope.
+>
+> **Legacy archive:** The original JavaScript/Node.js prototype is preserved at git tag [`v0-js-archive`](../../tree/v0-js-archive).
 
-- Single source of truth ("the cache") for LMS state, updated on a schedule.
-- New-item detection (diffing) so consumers only see changes, not full state every run.
-- One flow: update cache → diff → if new → notify Discord → sync Notion.
-- Email used narrowly: trigger a cache refresh or a Notion sync — not a full inbox client.
-- Optional MCP server for conversational querying and as entry point for AI scaffolding.
-- AI scaffolding drafts are never auto-submitted — a human always reviews and submits manually.
+---
 
-## Non-goals
+## Architecture (4 Backend Layers)
 
-- No auto-submission to the LMS, ever.
-- No multi-user support — single-account personal tool.
-- No dashboard in v1 — Discord + Notion cover visibility.
+Organized strictly into **Transport → Application → Domain → Data Access**. Only `/mcp` is exposed publicly via Cloudflare Tunnel (with OAuth 2.1 + PKCE); the internal HTTP API and PostgreSQL stay private inside Tailscale.
 
-## Architecture
+```mermaid
+flowchart TD
+    CronCLI["Cron / CLI"]
+    Tailscale["Tailscale (Private)"]
+    CF["Cloudflare Tunnel (/mcp ONLY)"]
 
-npm workspaces monorepo. Core owns LMS auth/session + scraping + storage. Everything else talks to core's API — never scrapes directly.
+    subgraph Transport["1. Transport Layer"]
+        Scheduler["Scheduler & CLI Runner"]
+        InternalHTTP["Internal HTTP API (:3031)"]
+        MCPServer["MCP Server (Scoped Auth)"]
+    end
 
-```text
-lms-hub/
-├── package.json                # workspaces root
-├── PROJECT_SPEC.md
-├── .env.example
-├── packages/
-│   ├── core/                   # scraper + cache + internal API (source of truth)
-│   │   └── src/
-│   │       ├── scraper/        # Playwright scraper
-│   │       ├── cache/          # SQLite store + diff logic
-│   │       ├── api/            # thin internal REST API
-│   │       └── models/         # Assignment, Notification, Message schemas
-│   ├── mcp-server/             # thin wrapper over core's API, exposes MCP tools
-│   └── integrations/
-│       ├── discord/            # bot/webhook, posts new items
-│       ├── notion/             # upserts rows into Notion DB
-│       └── email/              # inbound parser, triggers refresh / sync
-└── scripts/
-    └── run-cycle.js             # orchestrates: refresh cache -> diff -> notify -> sync
+    subgraph App["2. Application Layer"]
+        Orchestrator["SyncOrchestrator (Mutex + SyncSink)"]
+        QuerySvc["QueryService (Cache Reads & Search)"]
+    end
+
+    subgraph Domain["3. Domain Layer"]
+        DomainCore["Canonical Models · Hash/Diff · Asia/Manila DateParser · ReadOnlyPolicy"]
+    end
+
+    subgraph DataAccess["4. Data Access Layer"]
+        NEOScraper["NEOScraper (Chromium + FlowPaper)"]
+        BlobStore["BlobStore (sha256 PDFs)"]
+        StudyHubSink["StudyHubNotionSink (SyncSink)"]
+        PostgresRepo["PostgresRepo (pgxpool)"]
+    end
+
+    NEO["NEO LMS"]
+    PDF[("PDF Volume (/data/pdfs)")]
+    Notion["Notion: Study Hub"]
+    PG[("PostgreSQL 16")]
+
+    CronCLI --> Scheduler
+    Tailscale --> InternalHTTP
+    CF --> MCPServer
+
+    Scheduler --> Orchestrator
+    InternalHTTP -. "POST /refresh" .-> Orchestrator
+    InternalHTTP --> QuerySvc
+    MCPServer --> QuerySvc
+
+    Orchestrator --> DomainCore
+    DomainCore --> NEOScraper
+    DomainCore --> BlobStore
+    DomainCore --> StudyHubSink
+    DomainCore --> PostgresRepo
+    QuerySvc --> PostgresRepo
+
+    NEOScraper --> NEO
+    BlobStore --> PDF
+    StudyHubSink --> Notion
+    PostgresRepo --> PG
 ```
 
-## Data Flow
+---
+
+## Repository Layout
 
 ```text
-[cron / manual / email trigger]
-        │
-        ▼
-  core: refresh cache ──> scrape LMS, normalize, write to store
-        │
-        ▼
-  core: diff engine ──> compare new pull vs last known state
-        │
-        ├── no new items ──> stop
-        │
-        └── new items found
-                │
-                ▼
-        integrations/discord: post new items
-                │
-                ▼
-        integrations/notion: upsert new + changed items
+iacademy-neolms-hub/
+├── cmd/neolms/              # Single Go binary: login | sync-once | serve
+├── internal/
+│   ├── config/              # Environment config loader & validation
+│   ├── model/               # Canonical domain entities & ReadOnlyPolicy
+│   ├── repository/          # Content-addressed local BlobStore (sha256)
+│   └── scraper/             # Swappable Scraper interface + chromedp implementation
+├── docs/
+│   ├── decisions/           # Architecture Decision Records (MADR)
+│   └── open_decisions.md    # Open engineering questions from active blocks
+├── .env.example             # Configuration template (no secrets)
+└── go.mod
 ```
 
-`scripts/run-cycle.js` ties this together and is what the scheduler calls.
+### Build Progress
 
-## Prerequisites
+- [x] **Block 1 — Go skeleton & sign-in:** 4-layer module layout, `ReadOnlyPolicy`, `chromedp` session persistence, headless credential login & headed SSO `login`.
+- [x] **Block 2 — Lessons & FlowPaper PDFs:** `#user-menu` course discovery, 2-level lessons → sections scraper, HTML-to-Markdown conversion, FlowPaper PDF & inline image capture to `sha256` `BlobStore`.
+- [ ] **Block 3 — Assessments & diffing:** Unified 4-type assessments scraper, year-inferring `Asia/Manila` date parser, `ContentHash` + `DiffEngine`.
+- [ ] **Block 4 — PostgreSQL cache:** Docker Compose + Postgres 16, SQL migrations, `PostgresRepo` (`pgxpool`), `scrape_runs` audit log.
+- [ ] **Block 5 — Notion `StudyHubNotionSink`:** Non-destructive sync (`learning topics`, `school planner`, `notes`), `template_id` auto-creation, Notion File Upload API.
+- [ ] **Block 6 — Scheduler, HTTP API & `/mcp`:** Cron + mutex orchestration, Tailscale internal API, `/mcp` Streamable HTTP with OAuth 2.1 + PKCE + rate limiting.
+- [ ] **Block 7 — Proxmox VM deployment:** Multi-stage Docker image (Go + Chromium), GitHub Actions → GHCR → ephemeral Tailscale SSH deploy, `cloudflared` ingress (`/mcp` only).
 
-- Node 22+
-- `npm install` once at repo root (npm workspaces)
-- Playwright Chromium: `npx playwright install chromium` (Docker image already includes it)
+---
 
-## Setup
+## Quickstart & CLI Usage
+
+### Prerequisites
+- Go 1.27+
+- A Chromium-based browser (`chromium`, `chromium-browser`, `google-chrome`, or `brave`) — if `CHROMIUM_BIN` in `.env` does not exist on disk, the scraper automatically falls back to probing these binaries on `PATH`.
+
+### Setup
 
 ```bash
-npm install
 cp .env.example .env
-# edit .env with your credentials
+# Edit .env with your NEO_USERID / NEO_PASSWORD (or leave blank to use --headed SSO login)
 ```
 
-First login may need a visible browser (SSO/CAPTCHA):
-
-```env
-HEADLESS=false
-```
-
-This saves a session to `auth.json` for subsequent headless runs. `auth.json`, `.env`, and `output/` are git-ignored — never commit them.
-
-## Usage
+### Commands
 
 ```bash
-# single areas
-npm run scrape:todo
-npm run scrape:assignment
-npm run scrape:notifications
-npm run scrape:inbox
+# Sign in (reuses saved session in AUTH_FILE if still valid)
+go run ./cmd/neolms login
 
-# full cycle: scrape -> normalize -> diff -> discord -> notion
-npm run cycle
+# Sign in interactively via visible browser (e.g. Google SSO) or force a fresh login
+go run ./cmd/neolms login --headed
+go run ./cmd/neolms login --fresh
 
-# scrape + diff only, skip notify/sync
-npm run scrape:all
+# Run a one-shot scrape of enrolled courses, lessons, sections, and FlowPaper PDFs
+go run ./cmd/neolms sync-once
 
-# internal API (default http://127.0.0.1:3031)
-npm run core:api
+# Restrict a scrape to a single course ID and/or cap lessons per course
+go run ./cmd/neolms sync-once --course=<class_id> --limit=<n>
+
+# Run the full test suite with race detector
+go test -race ./...
 ```
 
-Flags for `node scripts/run-cycle.js`:
+---
 
-- `--scrape-only` — refresh + diff, skip notify/sync
-- `--skip-assignments` — skip assignment details step
-- `--no-cache` — treat everything as new
-- `--limit=N` / `--detail-limit=N` — cap list/detail loops
-- `--help` — show help
+## Safety & Security
 
-## Core API
+- **Strict Read-Only Policy:** `internal/model.ReadOnlyPolicy` intercepts browser traffic via CDP Fetch after login, aborting mutating `POST`/`PUT`/`PATCH`/`DELETE` requests (submissions, quiz answers, uploads, comments, messages, enrollments) while allowlisting read-only NEO widget `POST`s (`/user_to_do_widget/*`, `/class_lists_widget/*`) and read-only detail page routes.
+- **File & Secret Hygiene:** Saved session cookies (`AUTH_FILE`) and downloaded blobs (`PDF_DIR`) are written atomically with `0600` file permissions. `.env`, `auth.json`, and `data/` are gitignored and never committed.
+- **Network Isolation:** Internal HTTP endpoints (`:3031`) and PostgreSQL stay strictly inside Tailscale. Only `/mcp` is routed through Cloudflare Tunnel, protected by OAuth 2.1 + PKCE and rate limiting.
 
-- `GET /status`
-- `GET /assessments`, `GET /notifications`, `GET /inbox`
-- `POST /refresh` — scrape → normalize → store → diff
+---
 
-## Docker (Proxmox / any Docker host)
+## Documentation
 
-```bash
-docker compose up --build -d
-docker compose run --rm core npm run cycle
-```
-
-Schedule every 30 min (host crontab):
-
-```cron
-*/30 * * * * cd /opt/lms-hub && docker compose run --rm core npm run cycle >> /var/log/lms-cycle.log 2>&1
-```
-
-## Config
-
-See `.env.example` for all variables. Key ones:
-
-| Var | Purpose | Default |
-| --- | --- | --- |
-| `NEO_USERID` / `NEO_PASSWORD` | LMS login | — |
-| `HEADLESS` | `false` for first login | `true` |
-| `CORE_API_PORT` / `CORE_API_URL` | Internal API | `3031` |
-| `CACHE_PATH` | SQLite file | `./packages/core/data/cache.db` |
-| `AUTH_FILE` | Saved session | `./auth.json` |
-| `DISCORD_WEBHOOK_URL` | Cycle notifications | — |
-| `NOTION_TOKEN` / `NOTION_DB_ID` | Notion sync | — |
+- [ADR 0001: Go Rewrite Architecture and System Design](docs/decisions/0001-go-rewrite-architecture.md)
+- [Open Engineering Decisions](docs/open_decisions.md)
+- Legacy JS prototype: git tag `v0-js-archive`

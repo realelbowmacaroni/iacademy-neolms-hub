@@ -300,17 +300,25 @@ func TestResolveChromiumBinFallbackBrave(t *testing.T) {
 	}
 }
 
-func TestScrapeAllReturnsErrNotImplemented(t *testing.T) {
+func TestNewChromeScraperRejectsNilConfig(t *testing.T) {
+	if _, err := NewChromeScraper(nil); err == nil {
+		t.Fatal("NewChromeScraper(nil) expected error, got nil")
+	}
+}
+
+func TestScrapeAllRequiresBrowserOrSession(t *testing.T) {
 	s, err := NewChromeScraper(&config.Config{
-		NEOBaseURL: "https://iacademy-college.neolms.com",
-		AuthFile:   filepath.Join(t.TempDir(), "auth.json"),
+		NEOBaseURL:  "https://iacademy-college.neolms.com",
+		AuthFile:    filepath.Join(t.TempDir(), "missing-auth.json"),
+		ChromiumBin: "/nonexistent/chromium-for-test",
 	})
 	if err != nil {
 		t.Fatalf("NewChromeScraper() error = %v", err)
 	}
 
+	t.Setenv("PATH", t.TempDir())
 	_, err = s.ScrapeAll(context.Background())
-	if !errors.Is(err, ErrNotImplemented) {
-		t.Fatalf("ScrapeAll() error = %v, want ErrNotImplemented", err)
+	if err == nil {
+		t.Fatal("ScrapeAll() expected error when no chromium binary is available, got nil")
 	}
 }

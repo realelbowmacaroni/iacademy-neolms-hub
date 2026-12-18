@@ -11,6 +11,8 @@ import (
 	"syscall"
 
 	"github.com/realelbowmacaroni/iacademy-neolms-hub/internal/config"
+	"github.com/realelbowmacaroni/iacademy-neolms-hub/internal/model"
+	"github.com/realelbowmacaroni/iacademy-neolms-hub/internal/repository"
 	"github.com/realelbowmacaroni/iacademy-neolms-hub/internal/scraper"
 )
 
@@ -82,6 +84,8 @@ func runLogin(ctx context.Context, args []string) error {
 
 func runSyncOnce(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("sync-once", flag.ExitOnError)
+	courseID := fs.String("course", "", "restrict scrape to a single NEO LMS class ID")
+	limit := fs.Int("limit", 0, "maximum number of lessons to scrape per course (0 = unlimited)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -94,18 +98,40 @@ func runSyncOnce(ctx context.Context, args []string) error {
 		return err
 	}
 
-	s, err := newScraper(cfg)
+	blobStore, err := repository.NewLocalBlobStore(cfg.PDFDir)
+	if err != nil {
+		return fmt.Errorf("init blob store: %w", err)
+	}
+
+	s, err := scraper.NewChromeScraper(cfg)
+	if err != nil {
+		return err
+	}
+	s.SetBlobStore(blobStore)
+
+	snap, err := s.ScrapeLessons(ctx, scraper.ScrapeOptions{
+		CourseID:   *courseID,
+		MaxLessons: *limit,
+	})
 	if err != nil {
 		return err
 	}
 
-	snap, err := s.ScrapeAll(ctx)
-	if err != nil {
-		return err
+	var storedPDFs, storedImages int
+	for _, doc := range snap.Documents {
+		if doc.StorageKey == "" {
+			continue
+		}
+		switch doc.Source {
+		case model.DocumentSourceFlowPaperPDF:
+			storedPDFs++
+		case model.DocumentSourceInlineImage:
+			storedImages++
+		}
 	}
 
-	log.Printf("sync-once complete: %d courses, %d lessons, %d sections, %d documents, %d assessments",
-		len(snap.Courses), len(snap.Lessons), len(snap.Sections), len(snap.Documents), len(snap.Assessments))
+	log.Printf("sync-once complete: %d courses, %d lessons, %d sections, %d documents (%d PDFs stored, %d images stored in %s)",
+		len(snap.Courses), len(snap.Lessons), len(snap.Sections), len(snap.Documents), storedPDFs, storedImages, cfg.PDFDir)
 	return nil
 }
 
@@ -136,8 +162,8 @@ func printUsage() {
 	fmt.Fprintf(os.Stderr, `Usage: neolms <command> [flags]
 
 Commands:
-  login [--headed] [--fresh]  Authenticate with NEO LMS and persist session cookies to AUTH_FILE
-  sync-once                   Run a single read-only scrape and sync cycle
-  serve                       Start the HTTP API, MCP server, and background scheduler
+  login [--headed] [--fresh]             Authenticate with NEO LMS and persist session cookies to AUTH_FILE
+  sync-once [--course=<id>] [--limit=<n>] Run a single read-only scrape and sync cycle
+  serve                                  Start the HTTP API, MCP server, and background scheduler
 `)
 }
