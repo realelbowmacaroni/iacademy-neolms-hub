@@ -158,9 +158,14 @@ func (s *ChromeScraper) scrapeCourseAssessments(
 
 		const norm = (s) => (s || '').replace(/\s+/g, ' ').trim();
 		const headerRow = table.querySelector('thead tr:last-child') || table.querySelector('tr');
-		const headers = headerRow
-			? Array.from(headerRow.querySelectorAll('th')).map(th => norm(th.innerText || th.textContent).toLowerCase())
-			: [];
+		const headers = [];
+		if (headerRow) {
+			for (const th of headerRow.querySelectorAll('th')) {
+				const txt = norm(th.innerText || th.textContent).toLowerCase();
+				const span = Math.max(1, parseInt(th.getAttribute('colspan') || '1', 10) || 1);
+				for (let i = 0; i < span; i++) headers.push(txt);
+			}
+		}
 
 		const findCol = (pattern) => {
 			for (let i = 0; i < headers.length; i++) {
@@ -269,6 +274,9 @@ func (s *ChromeScraper) scrapeCourseAssessments(
 			if kind == model.AssessmentKindQuiz {
 				a.TimerMinutes = ParseTimerMinutes(metaCombined)
 			}
+			if a.Category == "" {
+				a.Category = extractLabeledLine(metaCombined, "Category:")
+			}
 			if a.OpensRaw == "" {
 				a.OpensRaw = extractLabeledLine(metaCombined, "Start:", "Opens:")
 			}
@@ -276,7 +284,7 @@ func (s *ChromeScraper) scrapeCourseAssessments(
 				a.DueRaw = extractLabeledLine(metaCombined, "Due:")
 			}
 			if a.SubmittedRaw == "" {
-				a.SubmittedRaw = extractLabeledLine(metaCombined, "Submitted:")
+				a.SubmittedRaw = extractLabeledLine(metaCombined, "Submitted:", "Completed:")
 			}
 		}
 

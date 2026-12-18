@@ -84,6 +84,21 @@ func TestNormalizeSubmissionStatus(t *testing.T) {
 			want:      model.SubmissionStatusLate,
 		},
 		{
+			name:      "submitted yes but graded no (waiting for grade) is submitted",
+			submitted: "Yes",
+			graded:    "No",
+			meta:      "Score\n\nWaiting for grade",
+			dueAt:     &pastDue,
+			want:      model.SubmissionStatusSubmitted,
+		},
+		{
+			name:      "submitted yes and graded yes is completed",
+			submitted: "Yes",
+			graded:    "Yes",
+			dueAt:     &pastDue,
+			want:      model.SubmissionStatusCompleted,
+		},
+		{
 			name:      "submitted timestamp ungraded is submitted",
 			submitted: "May 9, 8:15 pm",
 			graded:    "-",

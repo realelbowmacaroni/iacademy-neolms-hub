@@ -26,6 +26,13 @@ func TestDateParserParse(t *testing.T) {
 			wantHasT: true,
 		},
 		{
+			name:     "start without comma between day and time",
+			raw:      "Jul 18 4:42 pm",
+			termHint: "Term3-SY25-26",
+			wantTime: time.Date(2026, time.July, 18, 16, 42, 0, 0, loc),
+			wantHasT: true,
+		},
+		{
 			name:     "due date-only without time using SY25-26",
 			raw:      "Due: May 2",
 			termHint: "Term2-SY25-26",
