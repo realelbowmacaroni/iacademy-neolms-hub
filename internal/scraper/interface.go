@@ -21,7 +21,7 @@ type LoginOptions struct {
 	Timeout time.Duration
 }
 
-// ScrapeOptions optionally scopes a lesson/course scrape run.
+// ScrapeOptions optionally scopes a scrape run.
 type ScrapeOptions struct {
 	// CourseID restricts scraping to a single NEO LMS class ID when non-empty.
 	CourseID string
@@ -29,6 +29,12 @@ type ScrapeOptions struct {
 	MaxCourses int
 	// MaxLessons caps the number of lessons scraped per course (0 = unlimited).
 	MaxLessons int
+	// MaxAssessments caps the number of assessments scraped per course (0 = unlimited).
+	MaxAssessments int
+	// SkipLessons omits lesson/section scraping when true.
+	SkipLessons bool
+	// SkipAssessments omits assessment/quiz scraping when true.
+	SkipAssessments bool
 }
 
 // Scraper defines the swappable browser automation boundary for NEO LMS.
@@ -42,6 +48,9 @@ type Scraper interface {
 	// ScrapeLessons performs a read-only scrape of enrolled courses, lessons,
 	// sections, inline assets, and FlowPaper PDFs.
 	ScrapeLessons(ctx context.Context, opts ScrapeOptions) (model.Snapshot, error)
+	// Scrape performs a scoped read-only scrape of courses, lessons, sections,
+	// documents, and unified assessments in a single authenticated browser session.
+	Scrape(ctx context.Context, opts ScrapeOptions) (model.Snapshot, error)
 	// ScrapeAll performs a full read-only scrape of enrolled courses, lessons,
 	// sections, documents, and assessments.
 	ScrapeAll(ctx context.Context) (model.Snapshot, error)
