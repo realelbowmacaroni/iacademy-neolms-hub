@@ -1,0 +1,111 @@
+package repository
+
+import (
+	"context"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/realelbowmacaroni/iacademy-neolms-hub/internal/model"
+)
+
+func TestListEmbeddedMigrations(t *testing.T) {
+	files, err := ListEmbeddedMigrations()
+	if err != nil {
+		t.Fatalf("ListEmbeddedMigrations: %v", err)
+	}
+	if len(files) == 0 {
+		t.Fatalf("expected at least one embedded SQL migration")
+	}
+	if files[0] != "001_initial_schema.sql" {
+		t.Fatalf("first migration = %q, want 001_initial_schema.sql", files[0])
+	}
+}
+
+func TestNewPostgresRepoRejectsEmptyDSN(t *testing.T) {
+	if _, err := NewPostgresRepo(context.Background(), "   "); err == nil {
+		t.Fatalf("expected error for empty DATABASE_URL")
+	}
+}
+
+// TestPostgresRepoIntegration exercises migrations, atomic snapshot caching,
+// hash loading, notion_sync_map, and scrape_runs against a real PostgreSQL
+// instance when TEST_DATABASE_URL is configured.
+func TestPostgresRepoIntegration(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("TEST_DATABASE_URL"))
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL not set; skipping live PostgreSQL integration test")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	repo, err := NewPostgresRepo(ctx, dsn)
+	if err != nil {
+		t.Fatalf("NewPostgresRepo: %v", err)
+	}
+	defer repo.Close()
+
+	if err := repo.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate (1st pass): %v", err)
+	}
+	if err := repo.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate (idempotent 2nd pass): %v", err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	due := now.Add(48 * time.Hour)
+	snap := model.Snapshot{
+		ScrapedAt: now,
+		Courses: []model.Course{
+			{ID: "test-c1", RawTitle: "CS101-Term2-SY25-26", Code: "CS101", Term: "Term2-SY25-26", URL: "https://lms.example/student_class/show/test-c1", IsActive: true},
+		},
+		Lessons: []model.Lesson{
+			{ID: "test-l1", CourseID: "test-c1", Title: "Week 1", Position: 1, URL: "https://lms.example/student_lesson/show/test-c1?lesson_id=test-l1"},
+		},
+		Sections: []model.LessonSection{
+			{ID: "test-s1", LessonID: "test-l1", Title: "Intro", Position: 1, URL: "https://lms.example/student_lesson/show/test-c1?lesson_id=test-l1&section_id=test-s1", ContentKind: model.ContentKindHTML, BodyMarkdown: "Hello"},
+		},
+		Assessments: []model.Assessment{
+			{ID: "test-a1", CourseID: "test-c1", Kind: model.AssessmentKindDropbox, Title: "Lab 1", URL: "https://lms.example/student_dropbox_assignment/show/test-a1", DueAt: &due, DueHasTime: true, SubmissionStatus: model.SubmissionStatusPending},
+		},
+	}
+
+	diff := model.NewDiffEngine()
+	diff.StampHashes(&snap)
+
+	runID, err := repo.StartScrapeRun(ctx, model.ScrapeTriggerManual, now)
+	if err != nil {
+		t.Fatalf("StartScrapeRun: %v", err)
+	}
+	if err := repo.SaveSnapshot(ctx, snap); err != nil {
+		t.Fatalf("SaveSnapshot: %v", err)
+	}
+	if err := repo.FinishScrapeRun(ctx, runID, model.ScrapeRunStatusOK, time.Now().UTC(), model.DiffSummary{CoursesAdded: 1}, ""); err != nil {
+		t.Fatalf("FinishScrapeRun: %v", err)
+	}
+
+	hashes, err := repo.LoadEntityHashes(ctx)
+	if err != nil {
+		t.Fatalf("LoadEntityHashes: %v", err)
+	}
+	if hashes[model.EntityKey{Type: model.EntityTypeCourse, ID: "test-c1"}] != snap.Courses[0].ContentHash {
+		t.Fatalf("loaded course hash mismatch")
+	}
+
+	if err := repo.UpsertNotionSyncMapping(ctx, model.NotionSyncMapping{
+		EntityType:       model.EntityTypeCourse,
+		EntityID:         "test-c1",
+		NotionPageID:     "page-1",
+		NotionDatabaseID: "db-1",
+		LastSyncedHash:   snap.Courses[0].ContentHash,
+		SyncStatus:       model.NotionSyncStatusSynced,
+	}); err != nil {
+		t.Fatalf("UpsertNotionSyncMapping: %v", err)
+	}
+	gotMap, err := repo.GetNotionSyncMapping(ctx, model.EntityTypeCourse, "test-c1")
+	if err != nil || gotMap == nil || gotMap.NotionPageID != "page-1" {
+		t.Fatalf("GetNotionSyncMapping = %+v, err=%v", gotMap, err)
+	}
+}
