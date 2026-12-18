@@ -9,11 +9,13 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/realelbowmacaroni/iacademy-neolms-hub/internal/config"
 	"github.com/realelbowmacaroni/iacademy-neolms-hub/internal/model"
 	"github.com/realelbowmacaroni/iacademy-neolms-hub/internal/repository"
 	"github.com/realelbowmacaroni/iacademy-neolms-hub/internal/scraper"
+	"github.com/realelbowmacaroni/iacademy-neolms-hub/internal/service"
 )
 
 func main() {
@@ -86,6 +88,9 @@ func runSyncOnce(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("sync-once", flag.ExitOnError)
 	courseID := fs.String("course", "", "restrict scrape to a single NEO LMS class ID")
 	limit := fs.Int("limit", 0, "maximum number of lessons to scrape per course (0 = unlimited)")
+	assessmentsLimit := fs.Int("assessments-limit", 0, "maximum number of assessments to scrape per course (0 = unlimited)")
+	skipLessons := fs.Bool("skip-lessons", false, "skip scraping lessons and sections")
+	skipAssessments := fs.Bool("skip-assessments", false, "skip scraping assignments and quizzes")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -109,14 +114,23 @@ func runSyncOnce(ctx context.Context, args []string) error {
 	}
 	s.SetBlobStore(blobStore)
 
-	snap, err := s.ScrapeLessons(ctx, scraper.ScrapeOptions{
-		CourseID:   *courseID,
-		MaxLessons: *limit,
+	svc, err := service.NewSyncService(s, model.NewDiffEngine())
+	if err != nil {
+		return fmt.Errorf("init sync service: %w", err)
+	}
+
+	res, err := svc.SyncOnce(ctx, scraper.ScrapeOptions{
+		CourseID:        *courseID,
+		MaxLessons:      *limit,
+		MaxAssessments:  *assessmentsLimit,
+		SkipLessons:     *skipLessons,
+		SkipAssessments: *skipAssessments,
 	})
 	if err != nil {
 		return err
 	}
 
+	snap := res.Snapshot
 	var storedPDFs, storedImages int
 	for _, doc := range snap.Documents {
 		if doc.StorageKey == "" {
@@ -130,8 +144,10 @@ func runSyncOnce(ctx context.Context, args []string) error {
 		}
 	}
 
-	log.Printf("sync-once complete: %d courses, %d lessons, %d sections, %d documents (%d PDFs stored, %d images stored in %s)",
-		len(snap.Courses), len(snap.Lessons), len(snap.Sections), len(snap.Documents), storedPDFs, storedImages, cfg.PDFDir)
+	log.Printf("sync-once complete in %s: %d courses, %d lessons, %d sections, %d documents (%d PDFs, %d images in %s), %d assessments (%d total changes)",
+		res.Duration.Round(100*time.Millisecond),
+		len(snap.Courses), len(snap.Lessons), len(snap.Sections), len(snap.Documents),
+		storedPDFs, storedImages, cfg.PDFDir, len(snap.Assessments), res.Summary.TotalChanges())
 	return nil
 }
 
@@ -163,7 +179,8 @@ func printUsage() {
 
 Commands:
   login [--headed] [--fresh]             Authenticate with NEO LMS and persist session cookies to AUTH_FILE
-  sync-once [--course=<id>] [--limit=<n>] Run a single read-only scrape and sync cycle
+  sync-once [--course=<id>] [--limit=<n>] [--assessments-limit=<n>] [--skip-lessons] [--skip-assessments]
+                                         Run a single read-only scrape and diff cycle
   serve                                  Start the HTTP API, MCP server, and background scheduler
 `)
 }

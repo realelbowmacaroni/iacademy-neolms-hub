@@ -69,10 +69,10 @@ func (s *ChromeScraper) SetBlobStore(store repository.BlobStore) {
 	s.blobStore = store
 }
 
-// ScrapeAll performs a full read-only scrape of NEO LMS.
-// Currently delegates to ScrapeLessons (Block 3 will add unified assessments).
+// ScrapeAll performs a full read-only scrape of NEO LMS courses, lessons,
+// sections, documents, and unified assessments.
 func (s *ChromeScraper) ScrapeAll(ctx context.Context) (model.Snapshot, error) {
-	return s.ScrapeLessons(ctx, ScrapeOptions{})
+	return s.Scrape(ctx, ScrapeOptions{})
 }
 
 // resolveURL resolves rawHref against the scraper's configured NEOBaseURL.
