@@ -108,4 +108,171 @@ func TestPostgresRepoIntegration(t *testing.T) {
 	if err != nil || gotMap == nil || gotMap.NotionPageID != "page-1" {
 		t.Fatalf("GetNotionSyncMapping = %+v, err=%v", gotMap, err)
 	}
+
+	t.Run("AtomicRollbackOnInvalidLessonCourseID", func(t *testing.T) {
+		badSnap := model.Snapshot{
+			ScrapedAt: now.Add(time.Minute),
+			Courses: []model.Course{
+				{
+					ID:       "test-rollback-c1",
+					RawTitle: "ROLLBACK101-Term2-SY25-26",
+					Code:     "ROLLBACK101",
+					Term:     "Term2-SY25-26",
+					URL:      "https://lms.example/student_class/show/test-rollback-c1",
+					IsActive: true,
+				},
+			},
+			Lessons: []model.Lesson{
+				{
+					ID:       "test-rollback-l1",
+					CourseID: "nonexistent-course-id",
+					Title:    "Orphan Lesson",
+					Position: 1,
+					URL:      "https://lms.example/student_lesson/show/nonexistent?lesson_id=test-rollback-l1",
+				},
+			},
+		}
+		diff.StampHashes(&badSnap)
+
+		if err := repo.SaveSnapshot(ctx, badSnap); err == nil {
+			t.Fatalf("expected SaveSnapshot to fail on lesson referencing nonexistent course_id, got nil")
+		}
+
+		// Verify the earlier course write in the failed snapshot was rolled back,
+		// while previously committed data remains intact.
+		courses, err := repo.ListCourses(ctx, false)
+		if err != nil {
+			t.Fatalf("ListCourses after rollback: %v", err)
+		}
+		var foundOriginal, foundRolledBack bool
+		for _, c := range courses {
+			switch c.ID {
+			case "test-c1":
+				foundOriginal = true
+				if c.ContentHash != snap.Courses[0].ContentHash {
+					t.Fatalf("previously committed course hash changed: got %q, want %q", c.ContentHash, snap.Courses[0].ContentHash)
+				}
+			case "test-rollback-c1":
+				foundRolledBack = true
+			}
+		}
+		if foundRolledBack {
+			t.Fatalf("course test-rollback-c1 was persisted despite SaveSnapshot error; expected atomic rollback")
+		}
+		if !foundOriginal {
+			t.Fatalf("previously committed course test-c1 missing after failed SaveSnapshot")
+		}
+
+		afterHashes, err := repo.LoadEntityHashes(ctx)
+		if err != nil {
+			t.Fatalf("LoadEntityHashes after rollback: %v", err)
+		}
+		if _, exists := afterHashes[model.EntityKey{Type: model.EntityTypeCourse, ID: "test-rollback-c1"}]; exists {
+			t.Fatalf("rolled-back course hash unexpectedly present in LoadEntityHashes")
+		}
+		if _, exists := afterHashes[model.EntityKey{Type: model.EntityTypeLesson, ID: "test-rollback-l1"}]; exists {
+			t.Fatalf("failed lesson hash unexpectedly present in LoadEntityHashes")
+		}
+		if afterHashes[model.EntityKey{Type: model.EntityTypeCourse, ID: "test-c1"}] != snap.Courses[0].ContentHash {
+			t.Fatalf("previously committed course hash mismatch after rollback")
+		}
+		if afterHashes[model.EntityKey{Type: model.EntityTypeLesson, ID: "test-l1"}] != snap.Lessons[0].ContentHash {
+			t.Fatalf("previously committed lesson hash mismatch after rollback")
+		}
+		if afterHashes[model.EntityKey{Type: model.EntityTypeSection, ID: "test-s1"}] != snap.Sections[0].ContentHash {
+			t.Fatalf("previously committed section hash mismatch after rollback")
+		}
+		if afterHashes[model.EntityKey{Type: model.EntityTypeAssessment, ID: "test-a1"}] != snap.Assessments[0].ContentHash {
+			t.Fatalf("previously committed assessment hash mismatch after rollback")
+		}
+	})
+
+	t.Run("DocumentUpsertRetainsNotionFileUploadID", func(t *testing.T) {
+		const (
+			docID          = "test-doc-1"
+			notionUploadID = "notion-file-upload-abc123"
+		)
+
+		pageCount := 12
+		initialDocSnap := model.Snapshot{
+			ScrapedAt: now.Add(2 * time.Minute),
+			Documents: []model.LessonDocument{
+				{
+					ID:                 docID,
+					SectionID:          "test-s1",
+					NEOFileID:          "neo-file-101",
+					Filename:           "week1-slides.pdf",
+					Source:             model.DocumentSourceFlowPaperPDF,
+					SourceURL:          "https://lms.example/files/101",
+					PageCount:          &pageCount,
+					StorageKey:         "pdfs/aa/aabbcc.pdf",
+					SizeBytes:          12345,
+					SHA256:             "aabbcc112233",
+					NotionFileUploadID: notionUploadID,
+					DiscoveredAt:       now.Add(2 * time.Minute),
+				},
+			},
+		}
+		if err := repo.SaveSnapshot(ctx, initialDocSnap); err != nil {
+			t.Fatalf("SaveSnapshot (initial document): %v", err)
+		}
+
+		docs, err := repo.ListDocumentsBySection(ctx, "test-s1")
+		if err != nil {
+			t.Fatalf("ListDocumentsBySection (initial): %v", err)
+		}
+		var found *model.LessonDocument
+		for i := range docs {
+			if docs[i].ID == docID {
+				found = &docs[i]
+				break
+			}
+		}
+		if found == nil {
+			t.Fatalf("document %q not found after initial SaveSnapshot", docID)
+		}
+		if found.NotionFileUploadID != notionUploadID {
+			t.Fatalf("initial NotionFileUploadID = %q, want %q", found.NotionFileUploadID, notionUploadID)
+		}
+
+		// Re-scrape the same document with an empty incoming NotionFileUploadID.
+		rescrapeDocSnap := model.Snapshot{
+			ScrapedAt: now.Add(3 * time.Minute),
+			Documents: []model.LessonDocument{
+				{
+					ID:                 docID,
+					SectionID:          "test-s1",
+					NEOFileID:          "neo-file-101",
+					Filename:           "week1-slides-rescraped.pdf",
+					Source:             model.DocumentSourceFlowPaperPDF,
+					SourceURL:          "https://lms.example/files/101",
+					NotionFileUploadID: "",
+				},
+			},
+		}
+		if err := repo.SaveSnapshot(ctx, rescrapeDocSnap); err != nil {
+			t.Fatalf("SaveSnapshot (re-scrape document with empty NotionFileUploadID): %v", err)
+		}
+
+		docsAfter, err := repo.ListDocumentsBySection(ctx, "test-s1")
+		if err != nil {
+			t.Fatalf("ListDocumentsBySection (after re-scrape): %v", err)
+		}
+		var foundAfter *model.LessonDocument
+		for i := range docsAfter {
+			if docsAfter[i].ID == docID {
+				foundAfter = &docsAfter[i]
+				break
+			}
+		}
+		if foundAfter == nil {
+			t.Fatalf("document %q not found after re-scrape SaveSnapshot", docID)
+		}
+		if foundAfter.NotionFileUploadID != notionUploadID {
+			t.Fatalf("NotionFileUploadID after empty-ID re-scrape = %q, want %q", foundAfter.NotionFileUploadID, notionUploadID)
+		}
+		if foundAfter.Filename != "week1-slides-rescraped.pdf" {
+			t.Fatalf("Filename after re-scrape = %q, want %q", foundAfter.Filename, "week1-slides-rescraped.pdf")
+		}
+	})
 }
