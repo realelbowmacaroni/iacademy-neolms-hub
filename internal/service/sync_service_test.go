@@ -2,13 +2,20 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/realelbowmacaroni/iacademy-neolms-hub/internal/model"
+	"github.com/realelbowmacaroni/iacademy-neolms-hub/internal/repository"
 	"github.com/realelbowmacaroni/iacademy-neolms-hub/internal/scraper"
+	"github.com/realelbowmacaroni/iacademy-neolms-hub/internal/sink"
 )
 
 type fakeScraper struct {
@@ -261,5 +268,428 @@ func TestSyncServicePersistsSnapshotAndScrapeRun(t *testing.T) {
 	}
 	if store.savedCount != 1 || store.lastStatus != model.ScrapeRunStatusOK {
 		t.Fatalf("store state = (saved=%d, status=%q), want (1, ok)", store.savedCount, store.lastStatus)
+	}
+}
+
+type fakeSyncSink struct {
+	name      string
+	fn        func(ctx context.Context, snap model.Snapshot, diff model.SnapshotDiff) (sink.SyncReport, error)
+	callCount int
+}
+
+func (f *fakeSyncSink) Name() string {
+	if f.name == "" {
+		return "fake"
+	}
+	return f.name
+}
+
+func (f *fakeSyncSink) Sync(ctx context.Context, snap model.Snapshot, diff model.SnapshotDiff) (sink.SyncReport, error) {
+	f.callCount++
+	if f.fn != nil {
+		return f.fn(ctx, snap, diff)
+	}
+	return sink.SyncReport{SinkName: f.Name()}, nil
+}
+
+type orderedSyncStore struct {
+	*fakeSyncStore
+	mu     sync.Mutex
+	events []string
+	// finishCtxErr records ctx.Err() seen inside FinishScrapeRun.
+	finishCtxErr error
+}
+
+func (s *orderedSyncStore) SaveSnapshot(ctx context.Context, snap model.Snapshot) error {
+	s.mu.Lock()
+	s.events = append(s.events, "save_snapshot")
+	s.mu.Unlock()
+	return s.fakeSyncStore.SaveSnapshot(ctx, snap)
+}
+
+func (s *orderedSyncStore) FinishScrapeRun(ctx context.Context, id int64, status model.ScrapeRunStatus, finishedAt time.Time, summary model.DiffSummary, errText string) error {
+	s.mu.Lock()
+	s.events = append(s.events, "finish_run:"+string(status))
+	s.finishCtxErr = ctx.Err()
+	s.mu.Unlock()
+	return s.fakeSyncStore.FinishScrapeRun(ctx, id, status, finishedAt, summary, errText)
+}
+
+func TestSyncServiceRunsSinkAfterSnapshotAndReportsOK(t *testing.T) {
+	store := &orderedSyncStore{fakeSyncStore: &fakeSyncStore{}}
+	fs := &fakeScraper{
+		snaps: []model.Snapshot{
+			{Courses: []model.Course{{ID: "1", RawTitle: "CS101-Term2-SY25-26", IsActive: true}}},
+		},
+	}
+
+	sinkStub := &fakeSyncSink{
+		name: "studyhub",
+		fn: func(_ context.Context, _ model.Snapshot, _ model.SnapshotDiff) (sink.SyncReport, error) {
+			store.mu.Lock()
+			store.events = append(store.events, "sink_sync")
+			store.mu.Unlock()
+			return sink.SyncReport{SinkName: "studyhub", CoursesCreated: 1}, nil
+		},
+	}
+
+	svc, err := NewSyncService(fs, model.NewDiffEngine())
+	if err != nil {
+		t.Fatalf("NewSyncService: %v", err)
+	}
+	svc.SetStore(store)
+	svc.SetSink(sinkStub)
+
+	res, err := svc.SyncOnce(context.Background(), scraper.ScrapeOptions{})
+	if err != nil {
+		t.Fatalf("SyncOnce: %v", err)
+	}
+	if res.Status != model.ScrapeRunStatusOK {
+		t.Fatalf("res.Status = %q, want ok", res.Status)
+	}
+	if res.SinkReport.CoursesCreated != 1 || res.SinkReport.SinkName != "studyhub" {
+		t.Fatalf("unexpected SinkReport: %+v", res.SinkReport)
+	}
+	wantOrder := []string{"save_snapshot", "sink_sync", "finish_run:ok"}
+	if len(store.events) != len(wantOrder) {
+		t.Fatalf("events = %v, want %v", store.events, wantOrder)
+	}
+	for i := range wantOrder {
+		if store.events[i] != wantOrder[i] {
+			t.Fatalf("events[%d] = %q, want %q (all=%v)", i, store.events[i], wantOrder[i], store.events)
+		}
+	}
+}
+
+func TestSyncServicePreservesCacheOnSinkPartialAndFullFailure(t *testing.T) {
+	cases := []struct {
+		name      string
+		sinkFn    func(ctx context.Context, cancel context.CancelFunc) (sink.SyncReport, error)
+		wantIsErr error
+	}{
+		{
+			name: "partial_entity_failure",
+			sinkFn: func(_ context.Context, _ context.CancelFunc) (sink.SyncReport, error) {
+				rep := sink.SyncReport{
+					SinkName:       "studyhub",
+					CoursesCreated: 1,
+					Errors: []sink.EntityError{
+						{EntityType: model.EntityTypeAssessment, EntityID: "a1", Operation: "create", Err: "notion 502"},
+					},
+				}
+				return rep, sink.ErrPartialSync
+			},
+			wantIsErr: sink.ErrPartialSync,
+		},
+		{
+			name: "full_sink_failure",
+			sinkFn: func(_ context.Context, _ context.CancelFunc) (sink.SyncReport, error) {
+				return sink.SyncReport{SinkName: "studyhub"}, errors.New("notion unavailable")
+			},
+		},
+		{
+			name: "context_cancellation_during_sink",
+			sinkFn: func(_ context.Context, cancel context.CancelFunc) (sink.SyncReport, error) {
+				cancel()
+				return sink.SyncReport{SinkName: "studyhub"}, context.Canceled
+			},
+			wantIsErr: context.Canceled,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &orderedSyncStore{fakeSyncStore: &fakeSyncStore{}}
+			fs := &fakeScraper{
+				snaps: []model.Snapshot{
+					{
+						Courses: []model.Course{{ID: "1", RawTitle: "CS101-Term2-SY25-26", IsActive: true}},
+						Assessments: []model.Assessment{
+							{ID: "a1", CourseID: "1", Kind: model.AssessmentKindDropbox, Title: "Lab 1", SubmissionStatus: model.SubmissionStatusPending},
+						},
+					},
+				},
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			sinkStub := &fakeSyncSink{
+				name: "studyhub",
+				fn: func(ctx context.Context, _ model.Snapshot, _ model.SnapshotDiff) (sink.SyncReport, error) {
+					return tc.sinkFn(ctx, cancel)
+				},
+			}
+
+			svc, err := NewSyncService(fs, model.NewDiffEngine())
+			if err != nil {
+				t.Fatalf("NewSyncService: %v", err)
+			}
+			svc.SetStore(store)
+			svc.SetSink(sinkStub)
+
+			res, err := svc.SyncOnce(ctx, scraper.ScrapeOptions{})
+			if err == nil {
+				t.Fatalf("expected error from SyncOnce, got nil")
+			}
+			if tc.wantIsErr != nil && !errors.Is(err, tc.wantIsErr) {
+				t.Fatalf("SyncOnce error = %v, want errors.Is(_, %v)", err, tc.wantIsErr)
+			}
+			if res.Status != model.ScrapeRunStatusPartial {
+				t.Fatalf("res.Status = %q, want partial", res.Status)
+			}
+			if store.savedCount != 1 {
+				t.Fatalf("SaveSnapshot called %d times, want 1 (snapshot persisted before sink)", store.savedCount)
+			}
+			if store.hashes[model.EntityKey{Type: model.EntityTypeCourse, ID: "1"}] == "" {
+				t.Fatalf("expected course hash to remain intact in store after sink failure")
+			}
+			if store.hashes[model.EntityKey{Type: model.EntityTypeAssessment, ID: "a1"}] == "" {
+				t.Fatalf("expected assessment hash to remain intact in store after sink failure")
+			}
+			if store.lastStatus != model.ScrapeRunStatusPartial {
+				t.Fatalf("scrape_runs status = %q, want partial", store.lastStatus)
+			}
+			if !strings.Contains(store.lastErrText, "studyhub") {
+				t.Fatalf("scrape_runs error_text = %q, expected sink name context", store.lastErrText)
+			}
+			if store.finishCtxErr != nil {
+				t.Fatalf("FinishScrapeRun received cancelled context: %v", store.finishCtxErr)
+			}
+		})
+	}
+}
+
+// inMemoryFullStore implements SyncStore, NotionSyncStore, and DocumentUploadStore
+// for end-to-end SyncService + StudyHubNotionSink tests.
+type inMemoryFullStore struct {
+	*fakeSyncStore
+	mapMu     sync.Mutex
+	mappings  map[model.EntityKey]model.NotionSyncMapping
+	docUpload map[string]string
+}
+
+func newInMemoryFullStore() *inMemoryFullStore {
+	return &inMemoryFullStore{
+		fakeSyncStore: &fakeSyncStore{},
+		mappings:      make(map[model.EntityKey]model.NotionSyncMapping),
+		docUpload:     make(map[string]string),
+	}
+}
+
+func (s *inMemoryFullStore) UpsertNotionSyncMapping(_ context.Context, m model.NotionSyncMapping) error {
+	s.mapMu.Lock()
+	defer s.mapMu.Unlock()
+	s.mappings[model.EntityKey{Type: m.EntityType, ID: m.EntityID}] = m
+	return nil
+}
+
+func (s *inMemoryFullStore) GetNotionSyncMapping(_ context.Context, entityType model.EntityType, entityID string) (*model.NotionSyncMapping, error) {
+	s.mapMu.Lock()
+	defer s.mapMu.Unlock()
+	m, ok := s.mappings[model.EntityKey{Type: entityType, ID: entityID}]
+	if !ok {
+		return nil, nil
+	}
+	cp := m
+	return &cp, nil
+}
+
+func (s *inMemoryFullStore) ListNotionSyncMappings(_ context.Context, entityType model.EntityType) ([]model.NotionSyncMapping, error) {
+	s.mapMu.Lock()
+	defer s.mapMu.Unlock()
+	var out []model.NotionSyncMapping
+	for _, m := range s.mappings {
+		if entityType == "" || m.EntityType == entityType {
+			out = append(out, m)
+		}
+	}
+	return out, nil
+}
+
+func (s *inMemoryFullStore) SetDocumentNotionFileUploadID(_ context.Context, documentID, uploadID string) error {
+	s.mapMu.Lock()
+	defer s.mapMu.Unlock()
+	s.docUpload[documentID] = uploadID
+	return nil
+}
+
+func (s *inMemoryFullStore) GetDocumentNotionFileUploadID(_ context.Context, documentID string) (string, error) {
+	s.mapMu.Lock()
+	defer s.mapMu.Unlock()
+	return s.docUpload[documentID], nil
+}
+
+func TestSyncServiceEndToEndWithStudyHubNotionSink(t *testing.T) {
+	var (
+		mu              sync.Mutex
+		pageSeq         int
+		uploadSeq       int
+		pagesCreated    int
+		pagesUpdated    int
+		uploadsCreated  int
+		failNextPatch   bool
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/pages":
+			pageSeq++
+			pagesCreated++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": fmt.Sprintf("notion-page-%d", pageSeq),
+			})
+		case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/v1/pages/"):
+			if failNextPatch {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"message":"simulated notion outage"}`))
+				return
+			}
+			pagesUpdated++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": strings.TrimPrefix(r.URL.Path, "/v1/pages/"),
+			})
+		case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/v1/blocks/"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{}})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/file_uploads":
+			uploadSeq++
+			uploadsCreated++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":     fmt.Sprintf("notion-upload-%d", uploadSeq),
+				"status": "pending",
+			})
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/file_uploads/") && strings.HasSuffix(r.URL.Path, "/send"):
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/file_uploads/"), "/send")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":     id,
+				"status": "uploaded",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"unexpected route"}`))
+		}
+	}))
+	defer srv.Close()
+
+	blobStore, err := repository.NewLocalBlobStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBlobStore: %v", err)
+	}
+	pdfMeta, err := blobStore.Put(context.Background(), []byte("%PDF-1.4 sample content"), ".pdf")
+	if err != nil {
+		t.Fatalf("blobStore.Put pdf: %v", err)
+	}
+
+	store := newInMemoryFullStore()
+	studyHubSink, err := sink.NewStudyHubNotionSink(sink.StudyHubConfig{
+		Token:              "secret_test",
+		APIBaseURL:         srv.URL,
+		LearningTopicsDBID: "db-topics",
+		SchoolPlannerDBID:  "db-planner",
+		NotesDBID:          "db-notes",
+		CourseTemplateID:   "tmpl-course",
+		ActiveSemester:     "SM 2",
+		MaxRetries:         0,
+		BaseBackoff:        time.Millisecond,
+	}, store, blobStore)
+	if err != nil {
+		t.Fatalf("NewStudyHubNotionSink: %v", err)
+	}
+
+	due1 := time.Date(2026, time.May, 15, 23, 59, 0, 0, model.ManilaLocation())
+	due2 := time.Date(2026, time.May, 18, 23, 59, 0, 0, model.ManilaLocation())
+	baseSnap := func(due time.Time) model.Snapshot {
+		return model.Snapshot{
+			Courses: []model.Course{
+				{ID: "c1", RawTitle: "CS101-COURSE-Term2-SY25-26", Code: "CS101", Term: "Term2-SY25-26", IsActive: true, URL: "https://lms.example/student_class/show/c1"},
+				{ID: "c-manual", RawTitle: "Operation Manual", IsActive: true, URL: "https://lms.example/student_class/show/c-manual"},
+			},
+			Lessons: []model.Lesson{
+				{ID: "l1", CourseID: "c1", Title: "Week 1", Position: 1, URL: "https://lms.example/student_lesson/show/c1?lesson_id=l1"},
+			},
+			Sections: []model.LessonSection{
+				{ID: "s1", LessonID: "l1", Title: "Intro Slides", Position: 1, ContentKind: model.ContentKindFlowPaperPDF, BodyMarkdown: "Lecture overview", URL: "https://lms.example/student_lesson/show/c1?lesson_id=l1&section_id=s1"},
+			},
+			Documents: []model.LessonDocument{
+				{ID: "d1", SectionID: "s1", Filename: "week1.pdf", Source: model.DocumentSourceFlowPaperPDF, StorageKey: pdfMeta.StorageKey, SizeBytes: pdfMeta.SizeBytes, SHA256: pdfMeta.SHA256},
+			},
+			Assessments: []model.Assessment{
+				{ID: "a1", CourseID: "c1", Kind: model.AssessmentKindDropbox, Title: "Lab 1", DueAt: &due, DueHasTime: true, SubmissionStatus: model.SubmissionStatusPending, URL: "https://lms.example/student_dropbox_assignment/show/a1"},
+			},
+		}
+	}
+
+	fs := &fakeScraper{
+		snaps: []model.Snapshot{
+			baseSnap(due1),
+			baseSnap(due1),
+			baseSnap(due2),
+		},
+	}
+
+	svc, err := NewSyncService(fs, model.NewDiffEngine())
+	if err != nil {
+		t.Fatalf("NewSyncService: %v", err)
+	}
+	svc.SetStore(store)
+	svc.SetSink(studyHubSink)
+
+	// Run 1: initial sync creates 1 active course (skips Operation Manual), 1 assessment, 1 note + uploads PDF.
+	res1, err := svc.SyncOnce(context.Background(), scraper.ScrapeOptions{})
+	if err != nil {
+		t.Fatalf("run 1 failed: %v", err)
+	}
+	if res1.Status != model.ScrapeRunStatusOK {
+		t.Fatalf("run 1 status = %q, want ok", res1.Status)
+	}
+	if res1.SinkReport.CoursesCreated != 1 || res1.SinkReport.CoursesSkipped != 1 {
+		t.Fatalf("run 1 courses = (created=%d, skipped=%d), want (1, 1)", res1.SinkReport.CoursesCreated, res1.SinkReport.CoursesSkipped)
+	}
+	if res1.SinkReport.AssessmentsCreated != 1 || res1.SinkReport.NotesCreated != 1 || res1.SinkReport.FilesUploaded != 1 {
+		t.Fatalf("run 1 sink report = %+v", res1.SinkReport)
+	}
+	if gotUpload, _ := store.GetDocumentNotionFileUploadID(context.Background(), "d1"); gotUpload == "" {
+		t.Fatalf("expected document d1 notion_file_upload_id to be persisted")
+	}
+
+	// Run 2: identical snapshot -> zero additional Notion page writes or file uploads.
+	res2, err := svc.SyncOnce(context.Background(), scraper.ScrapeOptions{})
+	if err != nil {
+		t.Fatalf("run 2 failed: %v", err)
+	}
+	if res2.Status != model.ScrapeRunStatusOK {
+		t.Fatalf("run 2 status = %q, want ok", res2.Status)
+	}
+	mu.Lock()
+	createdAfterRun2, updatedAfterRun2, uploadsAfterRun2 := pagesCreated, pagesUpdated, uploadsCreated
+	mu.Unlock()
+	if createdAfterRun2 != 3 || updatedAfterRun2 != 0 || uploadsAfterRun2 != 1 {
+		t.Fatalf("run 2 Notion calls = (created=%d, updated=%d, uploads=%d), want (3, 0, 1)", createdAfterRun2, updatedAfterRun2, uploadsAfterRun2)
+	}
+
+	// Run 3: assessment deadline changed, Notion PATCH fails -> Postgres snapshot still persisted, status=partial.
+	mu.Lock()
+	failNextPatch = true
+	mu.Unlock()
+
+	res3, err := svc.SyncOnce(context.Background(), scraper.ScrapeOptions{})
+	if !errors.Is(err, sink.ErrPartialSync) {
+		t.Fatalf("run 3 error = %v, want errors.Is(_, sink.ErrPartialSync)", err)
+	}
+	if res3.Status != model.ScrapeRunStatusPartial {
+		t.Fatalf("run 3 status = %q, want partial", res3.Status)
+	}
+	if store.savedCount != 3 {
+		t.Fatalf("SaveSnapshot count = %d, want 3 (Postgres cache updated despite sink failure)", store.savedCount)
+	}
+	if store.lastStatus != model.ScrapeRunStatusPartial {
+		t.Fatalf("scrape_runs lastStatus = %q, want partial", store.lastStatus)
+	}
+	if store.hashes[model.EntityKey{Type: model.EntityTypeAssessment, ID: "a1"}] != res3.Snapshot.Assessments[0].ContentHash {
+		t.Fatalf("Postgres cache did not retain updated assessment hash after sink failure")
 	}
 }

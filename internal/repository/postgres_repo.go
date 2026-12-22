@@ -26,8 +26,9 @@ type PostgresRepo struct {
 
 // Compile-time checks that PostgresRepo satisfies repository interfaces.
 var (
-	_ SyncStore       = (*PostgresRepo)(nil)
-	_ NotionSyncStore = (*PostgresRepo)(nil)
+	_ SyncStore           = (*PostgresRepo)(nil)
+	_ NotionSyncStore     = (*PostgresRepo)(nil)
+	_ DocumentUploadStore = (*PostgresRepo)(nil)
 )
 
 // NewPostgresRepo connects to PostgreSQL via pgxpool and verifies connectivity.
@@ -640,6 +641,42 @@ func (r *PostgresRepo) ListDocumentsBySection(ctx context.Context, sectionID str
 		out = append(out, d)
 	}
 	return out, rows.Err()
+}
+
+// SetDocumentNotionFileUploadID persists the Notion File Upload ID on a lesson_documents row.
+func (r *PostgresRepo) SetDocumentNotionFileUploadID(ctx context.Context, documentID, uploadID string) error {
+	if strings.TrimSpace(documentID) == "" {
+		return errors.New("documentID must not be empty")
+	}
+	if _, err := r.pool.Exec(ctx, `
+		UPDATE lesson_documents
+		SET notion_file_upload_id = $2
+		WHERE id = $1
+	`, documentID, uploadID); err != nil {
+		return fmt.Errorf("set notion_file_upload_id for document %s: %w", documentID, err)
+	}
+	return nil
+}
+
+// GetDocumentNotionFileUploadID returns the persisted Notion File Upload ID for
+// a lesson_documents row, or ("", nil) if the document is not found or has no upload ID.
+func (r *PostgresRepo) GetDocumentNotionFileUploadID(ctx context.Context, documentID string) (string, error) {
+	if strings.TrimSpace(documentID) == "" {
+		return "", nil
+	}
+	var uploadID string
+	err := r.pool.QueryRow(ctx, `
+		SELECT notion_file_upload_id
+		FROM lesson_documents
+		WHERE id = $1
+	`, documentID).Scan(&uploadID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", nil
+		}
+		return "", fmt.Errorf("get notion_file_upload_id for document %s: %w", documentID, err)
+	}
+	return uploadID, nil
 }
 
 // ListAssessmentsByCourse returns cached assessments for a course ordered by due_at.

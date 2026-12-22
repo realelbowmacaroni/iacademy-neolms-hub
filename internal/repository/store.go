@@ -23,3 +23,10 @@ type NotionSyncStore interface {
 	GetNotionSyncMapping(ctx context.Context, entityType model.EntityType, entityID string) (*model.NotionSyncMapping, error)
 	ListNotionSyncMappings(ctx context.Context, entityType model.EntityType) ([]model.NotionSyncMapping, error)
 }
+
+// DocumentUploadStore persists Notion File Upload IDs on lesson_documents so
+// retries and subsequent sync runs reuse existing uploads instead of duplicating them.
+type DocumentUploadStore interface {
+	SetDocumentNotionFileUploadID(ctx context.Context, documentID, uploadID string) error
+	GetDocumentNotionFileUploadID(ctx context.Context, documentID string) (string, error)
+}
