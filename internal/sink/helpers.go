@@ -4,9 +4,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"mime"
+	"net/http"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -390,7 +392,33 @@ func notionLinkBookmarkBlocks(links []model.Link) []any {
 	return blocks
 }
 
-func notionFileUploadBlock(uploadID, filename string) map[string]any {
+// neoEntityID formats the durable identity stored in Notion's `NEO ID` rich_text property.
+func neoEntityID(entityType model.EntityType, entityID string) string {
+	return fmt.Sprintf("%s:%s", entityType, entityID)
+}
+
+// docAttachmentMarker returns a deterministic identifier embedded in PDF/file
+// block captions so ListBlockChildren can reconcile attached Notion-hosted files
+// (whose temporary signed URLs rotate on every read) without ever duplicating blocks.
+func docAttachmentMarker(doc model.LessonDocument) string {
+	id := strings.TrimSpace(doc.ID)
+	if id == "" {
+		id = strings.TrimSpace(doc.StorageKey)
+	}
+	if id == "" {
+		id = strings.TrimSpace(doc.Filename)
+	}
+	return "[neolms-doc:" + id + "]"
+}
+
+func notionFileUploadBlock(uploadID, filename string, doc model.LessonDocument) map[string]any {
+	captionText := strings.TrimSpace(filename)
+	marker := docAttachmentMarker(doc)
+	if captionText != "" {
+		captionText = captionText + " " + marker
+	} else {
+		captionText = marker
+	}
 	return map[string]any{
 		"object": "block",
 		"type":   "file",
@@ -400,6 +428,12 @@ func notionFileUploadBlock(uploadID, filename string) map[string]any {
 				"id": uploadID,
 			},
 			"name": filename,
+			"caption": []map[string]any{
+				{
+					"type": "text",
+					"text": map[string]any{"content": truncateRunes(captionText, maxRichTextRunes)},
+				},
+			},
 		},
 	}
 }
@@ -471,12 +505,12 @@ func notionOversizedFallbackBlock(doc model.LessonDocument, actualBytes, maxByte
 	}
 }
 
-func calloutPlainText(c *CalloutBlockData) string {
-	if c == nil {
+func richTextPlainText(items []RichTextItem) string {
+	if len(items) == 0 {
 		return ""
 	}
 	var b strings.Builder
-	for _, rt := range c.RichText {
+	for _, rt := range items {
 		if rt.PlainText != "" {
 			b.WriteString(rt.PlainText)
 		} else if rt.Text != nil {
@@ -484,6 +518,28 @@ func calloutPlainText(c *CalloutBlockData) string {
 		}
 	}
 	return b.String()
+}
+
+func calloutPlainText(c *CalloutBlockData) string {
+	if c == nil {
+		return ""
+	}
+	return richTextPlainText(c.RichText)
+}
+
+func isExpiredFileUploadError(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	if apiErr.StatusCode != http.StatusBadRequest && apiErr.StatusCode != http.StatusNotFound {
+		return false
+	}
+	msg := strings.ToLower(apiErr.Code + " " + apiErr.Message)
+	return strings.Contains(msg, "file_upload") ||
+		strings.Contains(msg, "expired") ||
+		strings.Contains(msg, "upload") ||
+		apiErr.Code == "object_not_found"
 }
 
 func detectContentType(filename string, fallback string) string {

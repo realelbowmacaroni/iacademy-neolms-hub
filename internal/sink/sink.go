@@ -17,6 +17,14 @@ var ErrPartialSync = errors.New("partial sync failure")
 // finds more than one matching page and fails closed to prevent duplicates.
 var ErrAmbiguousMatch = errors.New("ambiguous notion page match")
 
+// ErrSchemaPreflightFailed is returned when a target Study Hub database fails
+// preflight schema validation (e.g. missing required NEO ID rich_text property).
+var ErrSchemaPreflightFailed = errors.New("notion schema preflight failed")
+
+// ErrDuplicatePageMapping is returned when two distinct NEO entities would map
+// to the same Notion page ID.
+var ErrDuplicatePageMapping = errors.New("notion page already mapped to another entity")
+
 // SyncSink is the pluggable downstream target interface invoked by SyncService
 // after a scraped snapshot has been committed to PostgreSQL.
 type SyncSink interface {

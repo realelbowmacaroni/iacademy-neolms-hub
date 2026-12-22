@@ -533,6 +533,7 @@ func validateStudyHubProperties(dbID string, props map[string]any) error {
 		schema = map[string]string{
 			"Name":     "title",
 			"Semester": "select",
+			"NEO ID":   "rich_text",
 		}
 	case "db-planner":
 		schema = map[string]string{
@@ -541,12 +542,14 @@ func validateStudyHubProperties(dbID string, props map[string]any) error {
 			"learning topics": "relation",
 			"type":            "select",
 			"Done?":           "checkbox",
+			"NEO ID":          "rich_text",
 		}
 	case "db-notes":
 		schema = map[string]string{
 			"Name":            "title",
 			"learning topics": "relation",
 			"Created Date":    "date",
+			"NEO ID":          "rich_text",
 		}
 	default:
 		return fmt.Errorf("unknown database_id %q", dbID)
@@ -601,20 +604,11 @@ func matchesNotionFilter(props map[string]any, filter map[string]any) bool {
 	}
 	if titleCond, ok := filter["title"].(map[string]any); ok {
 		want, _ := titleCond["equals"].(string)
-		titleArr, _ := propVal["title"].([]any)
-		var got strings.Builder
-		for _, item := range titleArr {
-			if m, ok := item.(map[string]any); ok {
-				if txt, ok := m["text"].(map[string]any); ok {
-					if c, ok := txt["content"].(string); ok {
-						got.WriteString(c)
-					}
-				} else if pt, ok := m["plain_text"].(string); ok {
-					got.WriteString(pt)
-				}
-			}
-		}
-		return got.String() == want
+		return extractRichText(propVal["title"]) == want
+	}
+	if rtCond, ok := filter["rich_text"].(map[string]any); ok {
+		want, _ := rtCond["equals"].(string)
+		return extractRichText(propVal["rich_text"]) == want
 	}
 	if relCond, ok := filter["relation"].(map[string]any); ok {
 		wantID, _ := relCond["contains"].(string)
@@ -631,6 +625,70 @@ func matchesNotionFilter(props map[string]any, filter map[string]any) bool {
 	return true
 }
 
+func extractRichText(raw any) string {
+	arr, _ := raw.([]any)
+	var got strings.Builder
+	for _, item := range arr {
+		if m, ok := item.(map[string]any); ok {
+			if txt, ok := m["text"].(map[string]any); ok {
+				if c, ok := txt["content"].(string); ok {
+					got.WriteString(c)
+				}
+			} else if pt, ok := m["plain_text"].(string); ok {
+				got.WriteString(pt)
+			}
+		}
+	}
+	return got.String()
+}
+
+// sanitizeHostedFile transforms file_upload objects into Notion's real
+// Retrieving Files hosted contract ("type": "file" with rotating temporary
+// signed URLs and NO file_upload.id).
+func sanitizeHostedFile(obj map[string]any, seq *int) map[string]any {
+	if obj == nil {
+		return nil
+	}
+	t, _ := obj["type"].(string)
+	switch t {
+	case "file_upload":
+		*seq++
+		return map[string]any{
+			"type": "file",
+			"file": map[string]any{
+				"url":         fmt.Sprintf("https://prod-files-secure.s3.us-west-2.amazonaws.com/signed-%d?X-Amz-Signature=rot%d", *seq, *seq),
+				"expiry_time": time.Now().UTC().Add(time.Hour).Format(time.RFC3339),
+			},
+		}
+	case "pdf", "file":
+		inner, _ := obj[t].(map[string]any)
+		if inner != nil {
+			if innerType, _ := inner["type"].(string); innerType == "file_upload" {
+				*seq++
+				outInner := map[string]any{
+					"type": "file",
+					"file": map[string]any{
+						"url":         fmt.Sprintf("https://prod-files-secure.s3.us-west-2.amazonaws.com/signed-%d?X-Amz-Signature=rot%d", *seq, *seq),
+						"expiry_time": time.Now().UTC().Add(time.Hour).Format(time.RFC3339),
+					},
+				}
+				if capVal, ok := inner["caption"]; ok {
+					outInner["caption"] = capVal
+				}
+				if nameVal, ok := inner["name"]; ok {
+					outInner["name"] = nameVal
+				}
+				return map[string]any{
+					"object": "block",
+					"type":   t,
+					t:        outInner,
+				}
+			}
+		}
+	}
+	return obj
+}
+
 func TestSyncServiceEndToEndWithStudyHubNotionSink(t *testing.T) {
 	type fakePage struct {
 		ID         string
@@ -641,14 +699,16 @@ func TestSyncServiceEndToEndWithStudyHubNotionSink(t *testing.T) {
 	}
 
 	var (
-		mu             sync.Mutex
-		pageSeq        int
-		uploadSeq      int
-		pagesCreated   int
-		pagesUpdated   int
-		uploadsCreated int
-		failNextPatch  bool
-		pages          = make(map[string]*fakePage)
+		mu              sync.Mutex
+		pageSeq         int
+		uploadSeq       int
+		signedURLSeq    int
+		pagesCreated    int
+		pagesUpdated    int
+		uploadsCreated  int
+		failNextPatch   bool
+		includeNEOIDCol = true
+		pages           = make(map[string]*fakePage)
 	)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -657,6 +717,19 @@ func TestSyncServiceEndToEndWithStudyHubNotionSink(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 
 		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/databases/"):
+			dbID := strings.TrimPrefix(r.URL.Path, "/v1/databases/")
+			props := map[string]any{
+				"Name": map[string]any{"type": "title", "title": map[string]any{}},
+			}
+			if includeNEOIDCol {
+				props["NEO ID"] = map[string]any{"type": "rich_text", "rich_text": map[string]any{}}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":         dbID,
+				"properties": props,
+			})
+
 		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/databases/") && strings.HasSuffix(r.URL.Path, "/query"):
 			dbID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/databases/"), "/query")
 			var qBody map[string]any
@@ -733,7 +806,7 @@ func TestSyncServiceEndToEndWithStudyHubNotionSink(t *testing.T) {
 				"properties": p.Properties,
 			}
 			if p.Cover != nil {
-				resp["cover"] = p.Cover
+				resp["cover"] = sanitizeHostedFile(p.Cover, &signedURLSeq)
 			}
 			_ = json.NewEncoder(w).Encode(resp)
 
@@ -780,9 +853,9 @@ func TestSyncServiceEndToEndWithStudyHubNotionSink(t *testing.T) {
 				_, _ = w.Write([]byte(`{"message":"block not found"}`))
 				return
 			}
-			results := p.Children
-			if results == nil {
-				results = []map[string]any{}
+			results := make([]map[string]any, 0, len(p.Children))
+			for _, ch := range p.Children {
+				results = append(results, sanitizeHostedFile(ch, &signedURLSeq))
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
 
@@ -945,4 +1018,57 @@ func TestSyncServiceEndToEndWithStudyHubNotionSink(t *testing.T) {
 	if store.hashes[model.EntityKey{Type: model.EntityTypeAssessment, ID: "a1"}] != res3.Snapshot.Assessments[0].ContentHash {
 		t.Fatalf("Postgres cache did not retain updated assessment hash after sink failure")
 	}
+
+	// Verify schema preflight fail-closed preserves Postgres cache with zero Notion writes.
+	t.Run("SchemaPreflightMissingNEOIDFailsClosedAndPreservesCache", func(t *testing.T) {
+		mu.Lock()
+		includeNEOIDCol = false
+		failNextPatch = false
+		beforeCreated := pagesCreated
+		mu.Unlock()
+
+		preflightStore := newInMemoryFullStore()
+		preflightSink, err := sink.NewStudyHubNotionSink(sink.StudyHubConfig{
+			Token:              "secret_test",
+			APIBaseURL:         srv.URL,
+			LearningTopicsDBID: "db-topics",
+			SchoolPlannerDBID:  "db-planner",
+			NotesDBID:          "db-notes",
+			CourseTemplateID:   "tmpl-course",
+			ActiveSemester:     "SM 2",
+			MaxRetries:         0,
+			BaseBackoff:        time.Millisecond,
+		}, preflightStore, blobStore)
+		if err != nil {
+			t.Fatalf("NewStudyHubNotionSink: %v", err)
+		}
+
+		pfFS := &fakeScraper{snaps: []model.Snapshot{baseSnap(due1)}}
+		pfSvc, err := NewSyncService(pfFS, model.NewDiffEngine())
+		if err != nil {
+			t.Fatalf("NewSyncService: %v", err)
+		}
+		pfSvc.SetStore(preflightStore)
+		pfSvc.SetSink(preflightSink)
+
+		res, err := pfSvc.SyncOnce(context.Background(), scraper.ScrapeOptions{})
+		if err == nil {
+			t.Fatalf("expected schema preflight error when NEO ID property is missing, got nil")
+		}
+		if res.Status != model.ScrapeRunStatusPartial {
+			t.Fatalf("res.Status = %q, want partial", res.Status)
+		}
+		if preflightStore.savedCount != 1 {
+			t.Fatalf("SaveSnapshot count = %d, want 1 (Postgres cache preserved)", preflightStore.savedCount)
+		}
+		if preflightStore.lastStatus != model.ScrapeRunStatusPartial {
+			t.Fatalf("scrape_runs status = %q, want partial", preflightStore.lastStatus)
+		}
+		mu.Lock()
+		afterCreated := pagesCreated
+		mu.Unlock()
+		if afterCreated != beforeCreated {
+			t.Fatalf("expected 0 Notion page writes on failed schema preflight, got %d", afterCreated-beforeCreated)
+		}
+	})
 }

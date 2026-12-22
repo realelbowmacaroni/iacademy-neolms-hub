@@ -14,6 +14,8 @@ import (
 	"github.com/realelbowmacaroni/iacademy-neolms-hub/internal/repository"
 )
 
+const neoIDPropertyName = "NEO ID"
+
 // StudyHubConfig configures StudyHubNotionSink for the Notion "Study Hub" workspace.
 type StudyHubConfig struct {
 	Token              string
@@ -39,19 +41,23 @@ type StudyHubConfig struct {
 //
 // Invariants:
 //   - Never modifies Study Hub database schemas or overwrites course templates.
-//   - Only writes properties that exist in the live Study Hub schemas:
-//     * learning topics: Name, Semester ("SM 1" | "SM 2" | "Self Study")
-//     * school planner:  Name, Due Date, learning topics (relation), type (lowercase), Done? (one-way true)
-//     * notes:           Name, learning topics (relation), Created Date (on create only)
+//   - Preflights every target database via GET /v1/databases/{id} to verify the
+//     durable `NEO ID` (rich_text) property exists; fails closed with
+//     ErrSchemaPreflightFailed and zero writes if missing.
+//   - Only writes properties that exist in the Study Hub schemas (+ approved NEO ID):
+//     * learning topics: Name, Semester ("SM 1" | "SM 2" | "Self Study"), NEO ID
+//     * school planner:  Name, Due Date, learning topics (relation), type (lowercase), Done? (one-way true), NEO ID
+//     * notes:           Name, learning topics (relation), Created Date (on create only), NEO ID
+//   - Reconciles unmapped pages STRICTLY by `NEO ID` (never by title), preserving
+//     manual same-title rows untouched and preventing two distinct NEO entities from
+//     ever mapping to the same Notion page ID.
 //   - Creates courses with template_id and NO children so Notion duplicates inline views.
 //   - Preserves all user-owned properties (Done?, Tags, color code, Module, Self Study,
 //     next review, custom covers, manual body notes).
-//   - Queries target DB before creating any unmapped page (adopt 1 exact match, fail
-//     closed on >1 ambiguous matches or query errors) so crash/lost-response recovery
-//     never duplicates pages.
-//   - Reconciles live page cover & child blocks via GetPage + ListBlockChildren so
-//     upload state (notion_file_upload_id) and attachment state are strictly decoupled
-//     and oversized fallback callouts are deduplicated.
+//   - Reconciles live page cover (preserving any existing cover) and Notion-hosted
+//     file blocks via durable caption markers `[neolms-doc:<docID>]` and fallback
+//     markers `[neolms-oversized:<docID>]`, and recovers expired unattached file_uploads
+//     by re-uploading once.
 type StudyHubNotionSink struct {
 	cfg            StudyHubConfig
 	client         *NotionClient
@@ -153,9 +159,15 @@ func (s *StudyHubNotionSink) Name() string {
 	return "studyhub"
 }
 
+type syncRunState struct {
+	preflightDone map[string]error
+	pageOwners    map[string]model.EntityKey
+}
+
 // Sync reconciles courses, assessments, and lesson sections from snap into Notion's
-// Study Hub databases. It continues unaffected entities on per-entity failures,
-// persisting notion_sync_map immediately after each write.
+// Study Hub databases. It preflights target database schemas (requiring `NEO ID`
+// rich_text) before writing, continues unaffected entities on per-entity failures,
+// and persists notion_sync_map immediately after each write.
 func (s *StudyHubNotionSink) Sync(ctx context.Context, snap model.Snapshot, _ model.SnapshotDiff) (SyncReport, error) {
 	report := SyncReport{SinkName: s.Name()}
 
@@ -163,21 +175,31 @@ func (s *StudyHubNotionSink) Sync(ctx context.Context, snap model.Snapshot, _ mo
 		return report, err
 	}
 
-	// Preload existing course page mappings so assessments and notes can resolve
-	// learning topics relations even on incremental or partial snapshots.
-	coursePageIDs := make(map[string]string)
-	existingCourses, err := s.syncStore.ListNotionSyncMappings(ctx, model.EntityTypeCourse)
+	// Preload ALL existing mappings so we can both resolve learning topics relations
+	// AND guarantee two distinct NEO entities never map to the same Notion page ID.
+	allMappings, err := s.syncStore.ListNotionSyncMappings(ctx, "")
 	if err != nil {
-		return report, fmt.Errorf("load existing course mappings: %w", err)
+		return report, fmt.Errorf("load existing notion sync mappings: %w", err)
 	}
-	for _, m := range existingCourses {
-		if m.NotionPageID != "" {
+
+	coursePageIDs := make(map[string]string)
+	runState := &syncRunState{
+		preflightDone: make(map[string]error),
+		pageOwners:    make(map[string]model.EntityKey, len(allMappings)),
+	}
+	for _, m := range allMappings {
+		if m.NotionPageID == "" {
+			continue
+		}
+		key := model.EntityKey{Type: m.EntityType, ID: m.EntityID}
+		if m.EntityType == model.EntityTypeCourse {
 			coursePageIDs[m.EntityID] = m.NotionPageID
+		}
+		if _, exists := runState.pageOwners[m.NotionPageID]; !exists {
+			runState.pageOwners[m.NotionPageID] = key
 		}
 	}
 
-	// Track explicitly excluded courses in this snapshot so their assessments and
-	// sections do not pollute school planner or notes.
 	excludedCourses := make(map[string]bool)
 
 	// 1. Sync active-term courses -> learning topics.
@@ -190,7 +212,13 @@ func (s *StudyHubNotionSink) Sync(ctx context.Context, snap model.Snapshot, _ mo
 			report.CoursesSkipped++
 			continue
 		}
-		pageID, err := s.syncCourse(ctx, c, &report)
+		if err := s.ensureSchemaPreflight(ctx, s.cfg.LearningTopicsDBID, runState); err != nil {
+			if ctx.Err() != nil {
+				return report, ctx.Err()
+			}
+			return report, err
+		}
+		pageID, err := s.syncCourse(ctx, c, runState, &report)
 		if pageID != "" {
 			coursePageIDs[c.ID] = pageID
 		}
@@ -211,7 +239,13 @@ func (s *StudyHubNotionSink) Sync(ctx context.Context, snap model.Snapshot, _ mo
 			report.AssessmentsSkipped++
 			continue
 		}
-		if err := s.syncAssessment(ctx, a, coursePageIDs[a.CourseID], &report); err != nil {
+		if err := s.ensureSchemaPreflight(ctx, s.cfg.SchoolPlannerDBID, runState); err != nil {
+			if ctx.Err() != nil {
+				return report, ctx.Err()
+			}
+			return report, err
+		}
+		if err := s.syncAssessment(ctx, a, coursePageIDs[a.CourseID], runState, &report); err != nil {
 			if ctx.Err() != nil {
 				return report, ctx.Err()
 			}
@@ -243,6 +277,12 @@ func (s *StudyHubNotionSink) Sync(ctx context.Context, snap model.Snapshot, _ mo
 			report.NotesSkipped++
 			continue
 		}
+		if err := s.ensureSchemaPreflight(ctx, s.cfg.NotesDBID, runState); err != nil {
+			if ctx.Err() != nil {
+				return report, ctx.Err()
+			}
+			return report, err
+		}
 		coursePageID := ""
 		lessonTitle := ""
 		if hasLesson {
@@ -250,7 +290,7 @@ func (s *StudyHubNotionSink) Sync(ctx context.Context, snap model.Snapshot, _ mo
 			lessonTitle = lesson.Title
 		}
 
-		if err := s.syncSection(ctx, sec, lessonTitle, coursePageID, docsBySectionID[sec.ID], &report); err != nil {
+		if err := s.syncSection(ctx, sec, lessonTitle, coursePageID, docsBySectionID[sec.ID], runState, &report); err != nil {
 			if ctx.Err() != nil {
 				return report, ctx.Err()
 			}
@@ -264,63 +304,81 @@ func (s *StudyHubNotionSink) Sync(ctx context.Context, snap model.Snapshot, _ mo
 	return report, nil
 }
 
-// findExistingPageByIdentity queries a Notion database before CreatePage to prevent
-// duplicate pages after crashes, lost HTTP responses, or failed mapping upserts.
-//   - 0 matches -> ("", nil) — safe to create
-//   - 1 match   -> (pageID, nil) — adopt and reconcile
+// ensureSchemaPreflight verifies (once per database per Sync call) that dbID has
+// the required durable `NEO ID` rich_text property, failing closed with
+// ErrSchemaPreflightFailed and zero writes if absent.
+func (s *StudyHubNotionSink) ensureSchemaPreflight(ctx context.Context, dbID string, runState *syncRunState) error {
+	if err, checked := runState.preflightDone[dbID]; checked {
+		return err
+	}
+	db, err := s.client.GetDatabase(ctx, dbID)
+	if err != nil {
+		pfErr := fmt.Errorf("%w: inspect database %s: %w", ErrSchemaPreflightFailed, dbID, err)
+		runState.preflightDone[dbID] = pfErr
+		return pfErr
+	}
+	prop, ok := db.Properties[neoIDPropertyName]
+	if !ok || prop.Type != "rich_text" {
+		pfErr := fmt.Errorf("%w: database %s is missing required rich_text property %q", ErrSchemaPreflightFailed, dbID, neoIDPropertyName)
+		runState.preflightDone[dbID] = pfErr
+		return pfErr
+	}
+	runState.preflightDone[dbID] = nil
+	return nil
+}
+
+// verifyPageOwnership ensures no other distinct NEO entity is mapped to pageID.
+func (s *StudyHubNotionSink) verifyPageOwnership(pageID string, entityKey model.EntityKey, runState *syncRunState) error {
+	if pageID == "" {
+		return nil
+	}
+	if owner, taken := runState.pageOwners[pageID]; taken && owner != entityKey {
+		return fmt.Errorf("%w: notion page %s is already mapped to %s:%s (cannot map to %s:%s)",
+			ErrDuplicatePageMapping, pageID, owner.Type, owner.ID, entityKey.Type, entityKey.ID)
+	}
+	return nil
+}
+
+// findExistingPageByNEOID queries dbID strictly by the durable `NEO ID` rich_text
+// property (never by title):
+//   - 0 matches -> ("", nil) — safe to CreatePage (manual same-title rows untouched)
+//   - 1 match   -> verifies no other entity owns pageID, then returns (pageID, nil)
 //   - >1 match  -> ("", ErrAmbiguousMatch) — fail closed
-func (s *StudyHubNotionSink) findExistingPageByIdentity(
+func (s *StudyHubNotionSink) findExistingPageByNEOID(
 	ctx context.Context,
 	dbID string,
-	title string,
-	coursePageID string,
-	requireRelationMatch bool,
+	entityKey model.EntityKey,
+	runState *syncRunState,
 ) (string, error) {
-	trimmedTitle := strings.TrimSpace(title)
-	if trimmedTitle == "" {
-		return "", errors.New("cannot safely reconcile entity with empty title")
-	}
-
-	titleFilter := map[string]any{
-		"property": "Name",
-		"title": map[string]any{
-			"equals": trimmedTitle,
+	neoID := neoEntityID(entityKey.Type, entityKey.ID)
+	filter := map[string]any{
+		"property": neoIDPropertyName,
+		"rich_text": map[string]any{
+			"equals": neoID,
 		},
-	}
-
-	var filter map[string]any
-	if requireRelationMatch && coursePageID != "" {
-		filter = map[string]any{
-			"and": []map[string]any{
-				titleFilter,
-				{
-					"property": "learning topics",
-					"relation": map[string]any{
-						"contains": coursePageID,
-					},
-				},
-			},
-		}
-	} else {
-		filter = titleFilter
 	}
 
 	matches, err := s.client.QueryDatabase(ctx, dbID, filter)
 	if err != nil {
-		return "", fmt.Errorf("query existing page %q: %w", trimmedTitle, err)
+		return "", fmt.Errorf("query existing page by %s=%q: %w", neoIDPropertyName, neoID, err)
 	}
 
 	switch len(matches) {
 	case 0:
 		return "", nil
 	case 1:
-		return matches[0].ID, nil
+		pageID := matches[0].ID
+		if err := s.verifyPageOwnership(pageID, entityKey, runState); err != nil {
+			return "", err
+		}
+		return pageID, nil
 	default:
-		return "", fmt.Errorf("%w: found %d pages matching %q in database %s", ErrAmbiguousMatch, len(matches), trimmedTitle, dbID)
+		return "", fmt.Errorf("%w: found %d pages with %s=%q in database %s", ErrAmbiguousMatch, len(matches), neoIDPropertyName, neoID, dbID)
 	}
 }
 
-func (s *StudyHubNotionSink) syncCourse(ctx context.Context, c model.Course, report *SyncReport) (string, error) {
+func (s *StudyHubNotionSink) syncCourse(ctx context.Context, c model.Course, runState *syncRunState, report *SyncReport) (string, error) {
+	entityKey := model.EntityKey{Type: model.EntityTypeCourse, ID: c.ID}
 	hash := c.ContentHash
 	if hash == "" {
 		hash = model.HashCourse(c)
@@ -332,17 +390,22 @@ func (s *StudyHubNotionSink) syncCourse(ctx context.Context, c model.Course, rep
 		return "", err
 	}
 
-	if existing != nil && existing.NotionPageID != "" &&
-		existing.SyncStatus == model.NotionSyncStatusSynced &&
-		existing.LastSyncedHash == hash {
-		report.CoursesSkipped++
-		return existing.NotionPageID, nil
+	if existing != nil && existing.NotionPageID != "" {
+		if ownErr := s.verifyPageOwnership(existing.NotionPageID, entityKey, runState); ownErr != nil {
+			s.recordError(report, model.EntityTypeCourse, c.ID, "verify_mapping", ownErr)
+			return "", ownErr
+		}
+		if existing.SyncStatus == model.NotionSyncStatusSynced && existing.LastSyncedHash == hash {
+			report.CoursesSkipped++
+			return existing.NotionPageID, nil
+		}
 	}
 
-	// Exact live `learning topics` schema: ONLY Name (title) and Semester (select).
+	// Study Hub `learning topics` schema (+ approved NEO ID): Name, Semester, NEO ID.
 	props := map[string]any{
-		"Name":     notionTitleProp(c.RawTitle),
-		"Semester": notionSelectProp(resolveSemester(c, s.cfg.TermMap, s.cfg.ActiveSemester)),
+		"Name":            notionTitleProp(c.RawTitle),
+		"Semester":        notionSelectProp(resolveSemester(c, s.cfg.TermMap, s.cfg.ActiveSemester)),
+		neoIDPropertyName: notionRichTextProp(neoEntityID(model.EntityTypeCourse, c.ID)),
 	}
 
 	pageID := ""
@@ -350,9 +413,9 @@ func (s *StudyHubNotionSink) syncCourse(ctx context.Context, c model.Course, rep
 		pageID = existing.NotionPageID
 	}
 
-	// Pre-create reconciliation: adopt existing page if present; fail closed on ambiguity/query error.
+	// Pre-create reconciliation strictly by NEO ID.
 	if pageID == "" {
-		foundID, findErr := s.findExistingPageByIdentity(ctx, s.cfg.LearningTopicsDBID, c.RawTitle, "", false)
+		foundID, findErr := s.findExistingPageByNEOID(ctx, s.cfg.LearningTopicsDBID, entityKey, runState)
 		if findErr != nil {
 			s.persistErrorMapping(ctx, model.EntityTypeCourse, c.ID, existing, s.cfg.LearningTopicsDBID, findErr)
 			s.recordError(report, model.EntityTypeCourse, c.ID, "reconcile_course", findErr)
@@ -360,6 +423,7 @@ func (s *StudyHubNotionSink) syncCourse(ctx context.Context, c model.Course, rep
 		}
 		if foundID != "" {
 			pageID = foundID
+			runState.pageOwners[pageID] = entityKey
 			existing = &model.NotionSyncMapping{
 				EntityType:       model.EntityTypeCourse,
 				EntityID:         c.ID,
@@ -371,7 +435,6 @@ func (s *StudyHubNotionSink) syncCourse(ctx context.Context, c model.Course, rep
 	}
 
 	if pageID != "" {
-		// Update LMS-owned properties ONLY; never overwrite cover, template views, or user-owned fields.
 		if _, err := s.client.UpdatePage(ctx, pageID, UpdatePageRequest{
 			Properties: props,
 		}); err != nil {
@@ -392,11 +455,11 @@ func (s *StudyHubNotionSink) syncCourse(ctx context.Context, c model.Course, rep
 			s.recordError(report, model.EntityTypeCourse, c.ID, "upsert_mapping", err)
 			return pageID, err
 		}
+		runState.pageOwners[pageID] = entityKey
 		report.CoursesUpdated++
 		return pageID, nil
 	}
 
-	// Create new course page via native template_id with NO children and a curated public-domain cover.
 	createReq := CreatePageRequest{
 		Parent:     PageParent{DatabaseID: s.cfg.LearningTopicsDBID},
 		Properties: props,
@@ -419,6 +482,7 @@ func (s *StudyHubNotionSink) syncCourse(ctx context.Context, c model.Course, rep
 		s.recordError(report, model.EntityTypeCourse, c.ID, "create_course", err)
 		return "", err
 	}
+	runState.pageOwners[page.ID] = entityKey
 
 	if err := s.syncStore.UpsertNotionSyncMapping(ctx, model.NotionSyncMapping{
 		EntityType:       model.EntityTypeCourse,
@@ -438,7 +502,8 @@ func (s *StudyHubNotionSink) syncCourse(ctx context.Context, c model.Course, rep
 	return page.ID, nil
 }
 
-func (s *StudyHubNotionSink) syncAssessment(ctx context.Context, a model.Assessment, coursePageID string, report *SyncReport) error {
+func (s *StudyHubNotionSink) syncAssessment(ctx context.Context, a model.Assessment, coursePageID string, runState *syncRunState, report *SyncReport) error {
+	entityKey := model.EntityKey{Type: model.EntityTypeAssessment, ID: a.ID}
 	hash := a.ContentHash
 	if hash == "" {
 		hash = model.HashAssessment(a)
@@ -450,17 +515,22 @@ func (s *StudyHubNotionSink) syncAssessment(ctx context.Context, a model.Assessm
 		return err
 	}
 
-	if existing != nil && existing.NotionPageID != "" &&
-		existing.SyncStatus == model.NotionSyncStatusSynced &&
-		existing.LastSyncedHash == hash {
-		report.AssessmentsSkipped++
-		return nil
+	if existing != nil && existing.NotionPageID != "" {
+		if ownErr := s.verifyPageOwnership(existing.NotionPageID, entityKey, runState); ownErr != nil {
+			s.recordError(report, model.EntityTypeAssessment, a.ID, "verify_mapping", ownErr)
+			return ownErr
+		}
+		if existing.SyncStatus == model.NotionSyncStatusSynced && existing.LastSyncedHash == hash {
+			report.AssessmentsSkipped++
+			return nil
+		}
 	}
 
-	// Exact live `school planner` schema: Name, Due Date, learning topics, type (lowercase), Done?.
+	// Study Hub `school planner` schema (+ approved NEO ID): Name, Due Date, learning topics, type, Done?, NEO ID.
 	props := map[string]any{
-		"Name": notionTitleProp(a.Title),
-		"type": notionSelectProp(assessmentTypeLabel(a)),
+		"Name":            notionTitleProp(a.Title),
+		"type":            notionSelectProp(assessmentTypeLabel(a)),
+		neoIDPropertyName: notionRichTextProp(neoEntityID(model.EntityTypeAssessment, a.ID)),
 	}
 	if dueProp := buildAssessmentDueDate(a, s.loc); dueProp != nil {
 		props["Due Date"] = dueProp
@@ -468,8 +538,6 @@ func (s *StudyHubNotionSink) syncAssessment(ctx context.Context, a model.Assessm
 	if coursePageID != "" {
 		props["learning topics"] = notionRelationProp(coursePageID)
 	}
-	// CRITICAL INVARIANT: Auto-check Done? when NEO reports submitted/completed,
-	// but NEVER set Done? to false (omit it completely otherwise) so manual checks persist.
 	if isAssessmentDone(a.SubmissionStatus) {
 		props["Done?"] = notionCheckboxProp(true)
 	}
@@ -479,9 +547,9 @@ func (s *StudyHubNotionSink) syncAssessment(ctx context.Context, a model.Assessm
 		pageID = existing.NotionPageID
 	}
 
-	// Pre-create reconciliation: query DB before CreatePage.
+	// Pre-create reconciliation strictly by NEO ID.
 	if pageID == "" {
-		foundID, findErr := s.findExistingPageByIdentity(ctx, s.cfg.SchoolPlannerDBID, a.Title, coursePageID, true)
+		foundID, findErr := s.findExistingPageByNEOID(ctx, s.cfg.SchoolPlannerDBID, entityKey, runState)
 		if findErr != nil {
 			s.persistErrorMapping(ctx, model.EntityTypeAssessment, a.ID, existing, s.cfg.SchoolPlannerDBID, findErr)
 			s.recordError(report, model.EntityTypeAssessment, a.ID, "reconcile_assessment", findErr)
@@ -489,6 +557,7 @@ func (s *StudyHubNotionSink) syncAssessment(ctx context.Context, a model.Assessm
 		}
 		if foundID != "" {
 			pageID = foundID
+			runState.pageOwners[pageID] = entityKey
 			existing = &model.NotionSyncMapping{
 				EntityType:       model.EntityTypeAssessment,
 				EntityID:         a.ID,
@@ -500,7 +569,6 @@ func (s *StudyHubNotionSink) syncAssessment(ctx context.Context, a model.Assessm
 	}
 
 	if pageID != "" {
-		// Patch ONLY LMS-owned properties; preserve color code, Module, Done?, and manual body notes.
 		if _, err := s.client.UpdatePage(ctx, pageID, UpdatePageRequest{
 			Properties: props,
 		}); err != nil {
@@ -521,11 +589,11 @@ func (s *StudyHubNotionSink) syncAssessment(ctx context.Context, a model.Assessm
 			s.recordError(report, model.EntityTypeAssessment, a.ID, "upsert_mapping", err)
 			return err
 		}
+		runState.pageOwners[pageID] = entityKey
 		report.AssessmentsUpdated++
 		return nil
 	}
 
-	// Initial body children: NEO URL + category/timer metadata + description (never overwritten on update).
 	var children []any
 	if strings.TrimSpace(a.URL) != "" {
 		children = append(children, notionLinkBookmarkBlocks([]model.Link{{Text: "Open in NEO LMS", URL: a.URL}})...)
@@ -550,6 +618,7 @@ func (s *StudyHubNotionSink) syncAssessment(ctx context.Context, a model.Assessm
 		s.recordError(report, model.EntityTypeAssessment, a.ID, "create_assessment", err)
 		return err
 	}
+	runState.pageOwners[page.ID] = entityKey
 
 	if err := s.syncStore.UpsertNotionSyncMapping(ctx, model.NotionSyncMapping{
 		EntityType:       model.EntityTypeAssessment,
@@ -569,14 +638,25 @@ func (s *StudyHubNotionSink) syncAssessment(ctx context.Context, a model.Assessm
 	return nil
 }
 
+type preparedDocAttachment struct {
+	doc         model.LessonDocument
+	block       map[string]any
+	uploadID    string
+	reused      bool
+	isOversized bool
+	marker      string
+}
+
 func (s *StudyHubNotionSink) syncSection(
 	ctx context.Context,
 	sec model.LessonSection,
 	lessonTitle string,
 	coursePageID string,
 	docs []model.LessonDocument,
+	runState *syncRunState,
 	report *SyncReport,
 ) error {
+	entityKey := model.EntityKey{Type: model.EntityTypeSection, ID: sec.ID}
 	hash := sectionSyncHash(sec, docs)
 
 	existing, err := s.syncStore.GetNotionSyncMapping(ctx, model.EntityTypeSection, sec.ID)
@@ -585,11 +665,15 @@ func (s *StudyHubNotionSink) syncSection(
 		return err
 	}
 
-	if existing != nil && existing.NotionPageID != "" &&
-		existing.SyncStatus == model.NotionSyncStatusSynced &&
-		existing.LastSyncedHash == hash {
-		report.NotesSkipped++
-		return nil
+	if existing != nil && existing.NotionPageID != "" {
+		if ownErr := s.verifyPageOwnership(existing.NotionPageID, entityKey, runState); ownErr != nil {
+			s.recordError(report, model.EntityTypeSection, sec.ID, "verify_mapping", ownErr)
+			return ownErr
+		}
+		if existing.SyncStatus == model.NotionSyncStatusSynced && existing.LastSyncedHash == hash {
+			report.NotesSkipped++
+			return nil
+		}
 	}
 
 	pageID := ""
@@ -597,9 +681,9 @@ func (s *StudyHubNotionSink) syncSection(
 		pageID = existing.NotionPageID
 	}
 
-	// Pre-create reconciliation: adopt existing notes page if present; fail closed on ambiguity/query error.
+	// Pre-create reconciliation strictly by NEO ID.
 	if pageID == "" {
-		foundID, findErr := s.findExistingPageByIdentity(ctx, s.cfg.NotesDBID, sec.Title, coursePageID, true)
+		foundID, findErr := s.findExistingPageByNEOID(ctx, s.cfg.NotesDBID, entityKey, runState)
 		if findErr != nil {
 			s.persistErrorMapping(ctx, model.EntityTypeSection, sec.ID, existing, s.cfg.NotesDBID, findErr)
 			s.recordError(report, model.EntityTypeSection, sec.ID, "reconcile_note", findErr)
@@ -607,6 +691,7 @@ func (s *StudyHubNotionSink) syncSection(
 		}
 		if foundID != "" {
 			pageID = foundID
+			runState.pageOwners[pageID] = entityKey
 			existing = &model.NotionSyncMapping{
 				EntityType:       model.EntityTypeSection,
 				EntityID:         sec.ID,
@@ -614,16 +699,17 @@ func (s *StudyHubNotionSink) syncSection(
 				NotionDatabaseID: s.cfg.NotesDBID,
 				SyncStatus:       model.NotionSyncStatusError,
 			}
-			// Persist adopted page ID immediately so subsequent failures never lose it.
 			_ = s.syncStore.UpsertNotionSyncMapping(ctx, *existing)
 		}
 	}
 
 	// When reconciling an existing/adopted page, inspect live Notion page state
-	// (cover + child blocks) so upload state and attachment state are strictly decoupled.
+	// (cover + child blocks). Per Notion's Retrieving Files contract, attached files
+	// come back as type "file" with rotating signed URLs, so PDFs are matched by
+	// durable caption marker `[neolms-doc:<docID>]` and callouts by `[neolms-oversized:<docID>]`.
 	var (
 		liveCover            *PageCover
-		attachedUploadIDs    = make(map[string]bool)
+		existingFileCaptions []string
 		existingCalloutTexts []string
 	)
 	if pageID != "" {
@@ -642,8 +728,8 @@ func (s *StudyHubNotionSink) syncSection(
 			return listErr
 		}
 		for _, blk := range liveBlocks {
-			if blk.Type == "file" && blk.File != nil && blk.File.FileUpload != nil && blk.File.FileUpload.ID != "" {
-				attachedUploadIDs[blk.File.FileUpload.ID] = true
+			if blk.Type == "file" && blk.File != nil {
+				existingFileCaptions = append(existingFileCaptions, richTextPlainText(blk.File.Caption))
 			}
 			if blk.Type == "callout" && blk.Callout != nil {
 				existingCalloutTexts = append(existingCalloutTexts, calloutPlainText(blk.Callout))
@@ -651,6 +737,14 @@ func (s *StudyHubNotionSink) syncSection(
 		}
 	}
 
+	hasAttachedDoc := func(marker string) bool {
+		for _, capText := range existingFileCaptions {
+			if strings.Contains(capText, marker) {
+				return true
+			}
+		}
+		return false
+	}
 	hasFallbackMarker := func(marker string) bool {
 		for _, txt := range existingCalloutTexts {
 			if strings.Contains(txt, marker) {
@@ -676,11 +770,12 @@ func (s *StudyHubNotionSink) syncSection(
 
 	var partialErrs []string
 
-	// Resolve or upload section cover image (reusing persisted notion_file_upload_id).
+	// Cover preservation rule: if an existing/adopted notes page ALREADY has ANY
+	// cover (liveCover != nil), preserve it untouched! Only resolve/upload/attach
+	// the inline-image cover when creating a new page or when liveCover == nil.
 	var (
 		pageCover          *PageCover
-		coverUploadID      string
-		coverNewlyUploaded bool
+		coverReused        bool
 		coverFallbackBlock map[string]any
 		coverFallbackMark  string
 	)
@@ -688,8 +783,9 @@ func (s *StudyHubNotionSink) syncSection(
 	if coverStorageKey == "" && coverDoc != nil {
 		coverStorageKey = coverDoc.StorageKey
 	}
-	if coverStorageKey != "" {
-		uploadID, newlyUp, fallbackBlk, marker, err := s.resolveOrUploadCover(ctx, sec, coverDoc, coverStorageKey, report)
+	needCover := coverStorageKey != "" && (pageID == "" || liveCover == nil)
+	if needCover {
+		uploadID, reused, fallbackBlk, marker, err := s.resolveOrUploadCover(ctx, sec, coverDoc, coverStorageKey, false, report)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -697,8 +793,7 @@ func (s *StudyHubNotionSink) syncSection(
 			partialErrs = append(partialErrs, fmt.Sprintf("cover upload: %v", err))
 			s.recordError(report, model.EntityTypeSection, sec.ID, "upload_cover", err)
 		} else if uploadID != "" {
-			coverUploadID = uploadID
-			coverNewlyUploaded = newlyUp
+			coverReused = reused
 			pageCover = &PageCover{
 				Type:       "file_upload",
 				FileUpload: &FileUploadRef{ID: uploadID},
@@ -709,21 +804,22 @@ func (s *StudyHubNotionSink) syncSection(
 		}
 	}
 
-	// Resolve or upload PDF/file attachments.
-	var allAttachmentBlocks []any
-	var blocksToAppend []any
-	if coverFallbackBlock != nil {
-		allAttachmentBlocks = append(allAttachmentBlocks, coverFallbackBlock)
-		if pageID != "" && !hasFallbackMarker(coverFallbackMark) {
-			blocksToAppend = append(blocksToAppend, coverFallbackBlock)
-		}
-	}
-
+	// Resolve or upload PDF/file attachments, skipping any already present on the live page.
+	var preparedDocs []preparedDocAttachment
 	for _, doc := range attachmentDocs {
 		if doc.StorageKey == "" {
 			continue
 		}
-		blk, uploadID, isOversized, marker, err := s.resolveOrUploadDocument(ctx, doc, report)
+		// If reconciling an existing page and the file is ALREADY attached (matched by
+		// durable caption marker), skip completely without re-uploading or duplicating!
+		if pageID != "" && hasAttachedDoc(docAttachmentMarker(doc)) {
+			continue
+		}
+		// If oversized and fallback callout is ALREADY present on the page, skip!
+		if pageID != "" && doc.SizeBytes > s.cfg.MaxFileBytes && hasFallbackMarker(oversizedFallbackMarker(doc)) {
+			continue
+		}
+		prep, err := s.resolveOrUploadDocument(ctx, doc, false, report)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -732,60 +828,75 @@ func (s *StudyHubNotionSink) syncSection(
 			s.recordError(report, model.EntityTypeSection, sec.ID, "upload_file", err)
 			continue
 		}
-		if blk == nil {
+		if prep.block == nil {
 			continue
 		}
-		allAttachmentBlocks = append(allAttachmentBlocks, blk)
-		if pageID != "" {
-			if isOversized {
-				if !hasFallbackMarker(marker) {
-					blocksToAppend = append(blocksToAppend, blk)
-				}
-			} else if uploadID != "" && !attachedUploadIDs[uploadID] {
-				// File was uploaded (now or in a prior run) but is NOT yet attached to the page!
-				blocksToAppend = append(blocksToAppend, blk)
-			}
+		if pageID != "" && prep.isOversized && hasFallbackMarker(prep.marker) {
+			continue
 		}
+		preparedDocs = append(preparedDocs, prep)
 	}
 
-	// Exact live `notes` schema: ONLY Name (title), learning topics (relation), Created Date (create only).
+	// Study Hub `notes` schema (+ approved NEO ID): Name, learning topics, Created Date (create only), NEO ID.
 	props := map[string]any{
-		"Name": notionTitleProp(sec.Title),
+		"Name":            notionTitleProp(sec.Title),
+		neoIDPropertyName: notionRichTextProp(neoEntityID(model.EntityTypeSection, sec.ID)),
 	}
 	if coursePageID != "" {
 		props["learning topics"] = notionRelationProp(coursePageID)
 	}
 
 	if pageID != "" {
-		// Update LMS-owned properties only; preserve Tags, next review, Module, custom covers, and manual notes.
 		updateReq := UpdatePageRequest{
 			Properties: props,
 		}
-		// Attach cover ONLY if:
-		//  - cover is not already set to this exact file_upload ID, AND
-		//  - either it's newly uploaded, or the page currently has no cover (recovering from failed attach),
-		//    or we're recovering from an error state without a user custom external cover.
-		coverAlreadyAttached := liveCover != nil &&
-			liveCover.Type == "file_upload" &&
-			liveCover.FileUpload != nil &&
-			liveCover.FileUpload.ID == coverUploadID
-		userCustomCover := liveCover != nil && liveCover.Type == "external"
-		if pageCover != nil && !coverAlreadyAttached && (coverNewlyUploaded || liveCover == nil || (existing != nil && existing.SyncStatus == model.NotionSyncStatusError && !userCustomCover)) {
+		if pageCover != nil && liveCover == nil {
 			updateReq.Cover = pageCover
 		}
 
 		if _, err := s.client.UpdatePage(ctx, pageID, updateReq); err != nil {
-			s.persistErrorMapping(ctx, model.EntityTypeSection, sec.ID, existing, s.cfg.NotesDBID, err)
-			s.recordError(report, model.EntityTypeSection, sec.ID, "update_note", err)
-			return err
+			// Expired unattached cover file_upload recovery: re-upload once and retry UpdatePage.
+			if updateReq.Cover != nil && coverReused && isExpiredFileUploadError(err) {
+				freshID, _, _, _, reupErr := s.resolveOrUploadCover(ctx, sec, coverDoc, coverStorageKey, true, report)
+				if reupErr == nil && freshID != "" {
+					updateReq.Cover = &PageCover{Type: "file_upload", FileUpload: &FileUploadRef{ID: freshID}}
+					_, err = s.client.UpdatePage(ctx, pageID, updateReq)
+				}
+			}
+			if err != nil {
+				s.persistErrorMapping(ctx, model.EntityTypeSection, sec.ID, existing, s.cfg.NotesDBID, err)
+				s.recordError(report, model.EntityTypeSection, sec.ID, "update_note", err)
+				return err
+			}
 		}
-		// Append ONLY missing attachment/fallback blocks so existing manual notes
-		// and already-attached PDFs/callouts are never duplicated or clobbered.
+
+		// Build blocks to append (cover fallback if missing + missing PDFs/fallbacks).
+		var blocksToAppend []any
+		if coverFallbackBlock != nil && !hasFallbackMarker(coverFallbackMark) {
+			blocksToAppend = append(blocksToAppend, coverFallbackBlock)
+		}
+		hasReusedDoc := false
+		for _, p := range preparedDocs {
+			blocksToAppend = append(blocksToAppend, p.block)
+			if p.reused {
+				hasReusedDoc = true
+			}
+		}
+
 		if len(blocksToAppend) > 0 {
 			if err := s.client.AppendBlockChildren(ctx, pageID, blocksToAppend); err != nil {
-				s.persistErrorMapping(ctx, model.EntityTypeSection, sec.ID, existing, s.cfg.NotesDBID, err)
-				s.recordError(report, model.EntityTypeSection, sec.ID, "append_attachments", err)
-				return err
+				// Expired unattached PDF file_upload recovery: re-upload reused docs once and retry AppendBlockChildren.
+				if hasReusedDoc && isExpiredFileUploadError(err) {
+					rebuilt, rebuildErr := s.reuploadReusedDocs(ctx, coverFallbackBlock, hasFallbackMarker(coverFallbackMark), preparedDocs, report)
+					if rebuildErr == nil && len(rebuilt) > 0 {
+						err = s.client.AppendBlockChildren(ctx, pageID, rebuilt)
+					}
+				}
+				if err != nil {
+					s.persistErrorMapping(ctx, model.EntityTypeSection, sec.ID, existing, s.cfg.NotesDBID, err)
+					s.recordError(report, model.EntityTypeSection, sec.ID, "append_attachments", err)
+					return err
+				}
 			}
 		}
 
@@ -810,45 +921,88 @@ func (s *StudyHubNotionSink) syncSection(
 			s.recordError(report, model.EntityTypeSection, sec.ID, "upsert_mapping", err)
 			return err
 		}
+		runState.pageOwners[pageID] = entityKey
 		if len(partialErrs) == 0 {
 			report.NotesUpdated++
 		}
 		return nil
 	}
 
-	// Set Created Date on newly created notes page only.
+	// Brand-new notes page: set Created Date and initial body children.
 	createdAt := sec.FirstSeenAt
 	if createdAt.IsZero() {
 		createdAt = s.now()
 	}
 	props["Created Date"] = notionDateOnlyProp(createdAt, s.loc)
 
-	// Build initial body children for newly created notes page (Lesson context + NEO URL + body + links + attachments).
-	var children []any
-	if strings.TrimSpace(lessonTitle) != "" {
-		children = append(children, notionParagraphBlocks("Lesson: "+lessonTitle)...)
+	buildInitialChildren := func(docItems []preparedDocAttachment) []any {
+		var ch []any
+		if strings.TrimSpace(lessonTitle) != "" {
+			ch = append(ch, notionParagraphBlocks("Lesson: "+lessonTitle)...)
+		}
+		if strings.TrimSpace(sec.URL) != "" {
+			ch = append(ch, notionLinkBookmarkBlocks([]model.Link{{Text: "Open in NEO LMS", URL: sec.URL}})...)
+		}
+		ch = append(ch, notionParagraphBlocks(sec.BodyMarkdown)...)
+		ch = append(ch, notionLinkBookmarkBlocks(sec.Links)...)
+		if coverFallbackBlock != nil {
+			ch = append(ch, coverFallbackBlock)
+		}
+		for _, p := range docItems {
+			ch = append(ch, p.block)
+		}
+		return ch
 	}
-	if strings.TrimSpace(sec.URL) != "" {
-		children = append(children, notionLinkBookmarkBlocks([]model.Link{{Text: "Open in NEO LMS", URL: sec.URL}})...)
-	}
-	children = append(children, notionParagraphBlocks(sec.BodyMarkdown)...)
-	children = append(children, notionLinkBookmarkBlocks(sec.Links)...)
-	children = append(children, allAttachmentBlocks...)
 
-	page, err := s.client.CreatePage(ctx, CreatePageRequest{
+	createReq := CreatePageRequest{
 		Parent:     PageParent{DatabaseID: s.cfg.NotesDBID},
 		Properties: props,
 		Cover:      pageCover,
-		Children:   children,
-	})
-	if err != nil {
-		s.persistErrorMapping(ctx, model.EntityTypeSection, sec.ID, existing, s.cfg.NotesDBID, err)
-		s.recordError(report, model.EntityTypeSection, sec.ID, "create_note", err)
-		return err
+		Children:   buildInitialChildren(preparedDocs),
 	}
 
-	// Immediately persist the newly created NotionPageID even if an attachment failed,
-	// so recovery retries will reconcile this page rather than creating a duplicate page!
+	page, err := s.client.CreatePage(ctx, createReq)
+	if err != nil {
+		// Expired unattached file_upload recovery on CreatePage: if any reused cover/doc
+		// upload expired before page creation, re-upload once and retry CreatePage.
+		hasReusedDoc := false
+		for _, p := range preparedDocs {
+			if p.reused {
+				hasReusedDoc = true
+				break
+			}
+		}
+		if (coverReused || hasReusedDoc) && isExpiredFileUploadError(err) {
+			refreshed := false
+			if coverReused && coverStorageKey != "" {
+				if freshID, _, _, _, reupErr := s.resolveOrUploadCover(ctx, sec, coverDoc, coverStorageKey, true, report); reupErr == nil && freshID != "" {
+					createReq.Cover = &PageCover{Type: "file_upload", FileUpload: &FileUploadRef{ID: freshID}}
+					refreshed = true
+				}
+			}
+			if hasReusedDoc {
+				for i := range preparedDocs {
+					if preparedDocs[i].reused {
+						if freshPrep, reupErr := s.resolveOrUploadDocument(ctx, preparedDocs[i].doc, true, report); reupErr == nil && freshPrep.block != nil {
+							preparedDocs[i] = freshPrep
+							refreshed = true
+						}
+					}
+				}
+				createReq.Children = buildInitialChildren(preparedDocs)
+			}
+			if refreshed {
+				page, err = s.client.CreatePage(ctx, createReq)
+			}
+		}
+		if err != nil {
+			s.persistErrorMapping(ctx, model.EntityTypeSection, sec.ID, existing, s.cfg.NotesDBID, err)
+			s.recordError(report, model.EntityTypeSection, sec.ID, "create_note", err)
+			return err
+		}
+	}
+	runState.pageOwners[page.ID] = entityKey
+
 	mapping := model.NotionSyncMapping{
 		EntityType:       model.EntityTypeSection,
 		EntityID:         sec.ID,
@@ -875,22 +1029,51 @@ func (s *StudyHubNotionSink) syncSection(
 	return nil
 }
 
+func (s *StudyHubNotionSink) reuploadReusedDocs(
+	ctx context.Context,
+	coverFallbackBlock map[string]any,
+	coverFallbackAlreadyOnPage bool,
+	preparedDocs []preparedDocAttachment,
+	report *SyncReport,
+) ([]any, error) {
+	var rebuilt []any
+	if coverFallbackBlock != nil && !coverFallbackAlreadyOnPage {
+		rebuilt = append(rebuilt, coverFallbackBlock)
+	}
+	for _, p := range preparedDocs {
+		if p.reused {
+			fresh, err := s.resolveOrUploadDocument(ctx, p.doc, true, report)
+			if err != nil {
+				return nil, err
+			}
+			if fresh.block != nil {
+				rebuilt = append(rebuilt, fresh.block)
+			}
+		} else if p.block != nil {
+			rebuilt = append(rebuilt, p.block)
+		}
+	}
+	return rebuilt, nil
+}
+
 func (s *StudyHubNotionSink) resolveOrUploadCover(
 	ctx context.Context,
 	sec model.LessonSection,
 	coverDoc *model.LessonDocument,
 	storageKey string,
+	forceReupload bool,
 	report *SyncReport,
-) (uploadID string, newlyUploaded bool, fallbackBlock map[string]any, fallbackMarker string, err error) {
-	// 1. Check existing upload ID from document, persistent store, or in-memory cache.
-	if coverDoc != nil {
-		if id, ok := s.lookupExistingUploadID(ctx, *coverDoc); ok {
+) (uploadID string, reused bool, fallbackBlock map[string]any, fallbackMarker string, err error) {
+	if !forceReupload {
+		if coverDoc != nil {
+			if id, ok := s.lookupExistingUploadID(ctx, *coverDoc); ok {
+				report.FilesReused++
+				return id, true, nil, "", nil
+			}
+		} else if id, ok := s.uploadCache[storageKey]; ok && id != "" {
 			report.FilesReused++
-			return id, false, nil, "", nil
+			return id, true, nil, "", nil
 		}
-	} else if id, ok := s.uploadCache[storageKey]; ok && id != "" {
-		report.FilesReused++
-		return id, false, nil, "", nil
 	}
 
 	if s.blobStore == nil {
@@ -933,39 +1116,54 @@ func (s *StudyHubNotionSink) resolveOrUploadCover(
 		_ = s.docUploadStore.SetDocumentNotionFileUploadID(ctx, coverDoc.ID, uploadID)
 	}
 	report.FilesUploaded++
-	return uploadID, true, nil, "", nil
+	return uploadID, false, nil, "", nil
 }
 
 func (s *StudyHubNotionSink) resolveOrUploadDocument(
 	ctx context.Context,
 	doc model.LessonDocument,
+	forceReupload bool,
 	report *SyncReport,
-) (block map[string]any, uploadID string, isOversized bool, fallbackMarker string, err error) {
-	// 1. Reuse persisted upload ID if already uploaded.
-	if existingID, ok := s.lookupExistingUploadID(ctx, doc); ok {
-		report.FilesReused++
-		return notionFileUploadBlock(existingID, doc.Filename), existingID, false, "", nil
+) (preparedDocAttachment, error) {
+	if !forceReupload {
+		if existingID, ok := s.lookupExistingUploadID(ctx, doc); ok {
+			report.FilesReused++
+			return preparedDocAttachment{
+				doc:      doc,
+				block:    notionFileUploadBlock(existingID, doc.Filename, doc),
+				uploadID: existingID,
+				reused:   true,
+			}, nil
+		}
 	}
 
-	// 2. Fast-path oversized check using known SizeBytes before reading large blobs into memory.
 	if doc.SizeBytes > s.cfg.MaxFileBytes {
 		report.FilesFallback++
-		return notionOversizedFallbackBlock(doc, doc.SizeBytes, s.cfg.MaxFileBytes, s.cfg.FallbackBaseURL), "", true, oversizedFallbackMarker(doc), nil
+		return preparedDocAttachment{
+			doc:         doc,
+			block:       notionOversizedFallbackBlock(doc, doc.SizeBytes, s.cfg.MaxFileBytes, s.cfg.FallbackBaseURL),
+			isOversized: true,
+			marker:      oversizedFallbackMarker(doc),
+		}, nil
 	}
 
 	if s.blobStore == nil {
-		return nil, "", false, "", errors.New("blob store is nil; cannot read document")
+		return preparedDocAttachment{}, errors.New("blob store is nil; cannot read document")
 	}
 
 	data, err := s.blobStore.Get(ctx, doc.StorageKey)
 	if err != nil {
-		return nil, "", false, "", fmt.Errorf("read document blob %s: %w", doc.StorageKey, err)
+		return preparedDocAttachment{}, fmt.Errorf("read document blob %s: %w", doc.StorageKey, err)
 	}
 
-	// 3. Authoritative oversized check on actual byte length.
 	if int64(len(data)) > s.cfg.MaxFileBytes {
 		report.FilesFallback++
-		return notionOversizedFallbackBlock(doc, int64(len(data)), s.cfg.MaxFileBytes, s.cfg.FallbackBaseURL), "", true, oversizedFallbackMarker(doc), nil
+		return preparedDocAttachment{
+			doc:         doc,
+			block:       notionOversizedFallbackBlock(doc, int64(len(data)), s.cfg.MaxFileBytes, s.cfg.FallbackBaseURL),
+			isOversized: true,
+			marker:      oversizedFallbackMarker(doc),
+		}, nil
 	}
 
 	filename := strings.TrimSpace(doc.Filename)
@@ -974,9 +1172,9 @@ func (s *StudyHubNotionSink) resolveOrUploadDocument(
 	}
 	contentType := detectContentType(filename, "application/pdf")
 
-	uploadID, err = s.client.UploadFile(ctx, filename, contentType, data)
+	uploadID, err := s.client.UploadFile(ctx, filename, contentType, data)
 	if err != nil {
-		return nil, "", false, "", err
+		return preparedDocAttachment{}, err
 	}
 
 	if doc.StorageKey != "" {
@@ -987,7 +1185,12 @@ func (s *StudyHubNotionSink) resolveOrUploadDocument(
 	}
 
 	report.FilesUploaded++
-	return notionFileUploadBlock(uploadID, filename), uploadID, false, "", nil
+	return preparedDocAttachment{
+		doc:      doc,
+		block:    notionFileUploadBlock(uploadID, filename, doc),
+		uploadID: uploadID,
+		reused:   false,
+	}, nil
 }
 
 func (s *StudyHubNotionSink) lookupExistingUploadID(ctx context.Context, doc model.LessonDocument) (string, bool) {

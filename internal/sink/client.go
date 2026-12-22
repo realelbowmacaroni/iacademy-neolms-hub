@@ -140,16 +140,36 @@ type ExternalFile struct {
 	URL string `json:"url"`
 }
 
-// FileUploadRef references an uploaded Notion file_upload ID.
+// HostedFile represents a Notion-hosted file returned by GET /v1/pages and
+// GET /v1/blocks/{id}/children with a rotating temporary signed URL.
+type HostedFile struct {
+	URL        string `json:"url"`
+	ExpiryTime string `json:"expiry_time,omitempty"`
+}
+
+// FileUploadRef references an uploaded Notion file_upload ID (write-time only).
 type FileUploadRef struct {
 	ID string `json:"id"`
 }
 
-// PageCover represents a Notion page cover (external URL or file_upload).
+// PageCover represents a Notion page cover (external URL, Notion-hosted file, or file_upload).
 type PageCover struct {
 	Type       string         `json:"type"`
 	External   *ExternalFile  `json:"external,omitempty"`
+	File       *HostedFile    `json:"file,omitempty"`
 	FileUpload *FileUploadRef `json:"file_upload,omitempty"`
+}
+
+// DatabasePropertySchema describes a single property in a Notion database schema.
+type DatabasePropertySchema struct {
+	ID   string `json:"id,omitempty"`
+	Type string `json:"type"`
+}
+
+// DatabaseRecord is the minimal response returned by GET /v1/databases/{id}.
+type DatabaseRecord struct {
+	ID         string                            `json:"id"`
+	Properties map[string]DatabasePropertySchema `json:"properties"`
 }
 
 // CreatePageRequest is the payload for POST /v1/pages.
@@ -191,10 +211,14 @@ type RichTextItem struct {
 }
 
 // FileBlockData is the file payload on a Notion file block.
+// Per Notion's Retrieving Files contract, attached file_uploads are returned as
+// type "file" with a temporary signed URL and durable caption rich_text.
 type FileBlockData struct {
 	Type       string         `json:"type"`
+	File       *HostedFile    `json:"file,omitempty"`
 	FileUpload *FileUploadRef `json:"file_upload,omitempty"`
 	Name       string         `json:"name,omitempty"`
+	Caption    []RichTextItem `json:"caption,omitempty"`
 }
 
 // CalloutBlockData is the callout payload on a Notion callout block.
@@ -256,6 +280,18 @@ func (c *NotionClient) UpdatePage(ctx context.Context, pageID string, req Update
 	var resp PageResponse
 	if err := c.doJSON(ctx, http.MethodPatch, "/v1/pages/"+pageID, req, true, &resp); err != nil {
 		return PageResponse{}, err
+	}
+	return resp, nil
+}
+
+// GetDatabase calls GET /v1/databases/{databaseID} (idempotent) for schema preflight.
+func (c *NotionClient) GetDatabase(ctx context.Context, databaseID string) (DatabaseRecord, error) {
+	if strings.TrimSpace(databaseID) == "" {
+		return DatabaseRecord{}, errors.New("database id must not be empty")
+	}
+	var resp DatabaseRecord
+	if err := c.doJSON(ctx, http.MethodGet, "/v1/databases/"+databaseID, nil, true, &resp); err != nil {
+		return DatabaseRecord{}, err
 	}
 	return resp, nil
 }
