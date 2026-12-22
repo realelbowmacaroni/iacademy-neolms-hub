@@ -46,6 +46,9 @@ func TestLoadDefaultsWithoutNotionCreds(t *testing.T) {
 	if cfg.NotionTermMap["Term2"] != "SM 2" {
 		t.Fatalf("NotionTermMap[Term2] = %q, want %q", cfg.NotionTermMap["Term2"], "SM 2")
 	}
+	if _, hasTerm3 := cfg.NotionTermMap["Term3"]; hasTerm3 {
+		t.Fatalf("default NotionTermMap must not emit SM 3 (not a valid Study Hub Semester option): %v", cfg.NotionTermMap)
+	}
 	if err := cfg.ValidateFor("sync-once"); err != nil {
 		t.Fatalf("ValidateFor(sync-once) without Notion creds failed: %v", err)
 	}

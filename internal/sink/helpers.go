@@ -130,8 +130,18 @@ func matchesAnyPattern(patterns []*regexp.Regexp, values ...string) bool {
 	return false
 }
 
+var (
+	// validLearningTopicSemesters matches the exact live Study Hub `learning topics.Semester` options.
+	validLearningTopicSemesters = map[string]bool{
+		"SM 1":       true,
+		"SM 2":       true,
+		"Self Study": true,
+	}
+)
+
 // resolveSemester maps a course's Term token (e.g. "Term2-SY25-26") via termMap
-// (e.g. {"Term2": "SM 2"}), falling back to activeSemester.
+// (e.g. {"Term2": "SM 2"}), constrained strictly to existing live Study Hub
+// `learning topics.Semester` options ("SM 1", "SM 2", "Self Study").
 func resolveSemester(c model.Course, termMap map[string]string, activeSemester string) string {
 	token := termTokenPattern.FindString(c.Term)
 	if token == "" {
@@ -139,13 +149,15 @@ func resolveSemester(c model.Course, termMap map[string]string, activeSemester s
 	}
 	if token != "" {
 		for k, v := range termMap {
-			if strings.EqualFold(strings.TrimSpace(k), token) && strings.TrimSpace(v) != "" {
-				return strings.TrimSpace(v)
+			if strings.EqualFold(strings.TrimSpace(k), token) {
+				if val := strings.TrimSpace(v); validLearningTopicSemesters[val] {
+					return val
+				}
 			}
 		}
 	}
-	if strings.TrimSpace(activeSemester) != "" {
-		return strings.TrimSpace(activeSemester)
+	if val := strings.TrimSpace(activeSemester); validLearningTopicSemesters[val] {
+		return val
 	}
 	return "SM 2"
 }
@@ -201,18 +213,19 @@ func buildAssessmentDueDate(a model.Assessment, loc *time.Location) map[string]a
 	return nil
 }
 
-// assessmentTypeLabel normalizes an assessment's Category/Kind into a clean Study Hub select label.
+// assessmentTypeLabel maps an assessment strictly to the existing live Study Hub
+// `school planner.type` select options: ["task", "event", "study", "homework", "test", "quiz", "tracking"].
 func assessmentTypeLabel(a model.Assessment) string {
-	if cat := strings.TrimSpace(a.Category); cat != "" {
-		return cat
-	}
-	switch a.Kind {
-	case model.AssessmentKindQuiz:
-		return "Quiz"
-	case model.AssessmentKindDropbox, model.AssessmentKindFreeform, model.AssessmentKindOffline:
-		return "Assignment"
+	cat := strings.ToLower(strings.TrimSpace(a.Category))
+	switch {
+	case a.Kind == model.AssessmentKindQuiz || strings.Contains(cat, "quiz"):
+		return "quiz"
+	case strings.Contains(cat, "exam") || strings.Contains(cat, "test") || strings.Contains(cat, "midterm") || strings.Contains(cat, "final"):
+		return "test"
+	case a.Kind == model.AssessmentKindDropbox || a.Kind == model.AssessmentKindFreeform || a.Kind == model.AssessmentKindOffline:
+		return "homework"
 	default:
-		return "Assignment"
+		return "task"
 	}
 }
 
@@ -391,6 +404,31 @@ func notionFileUploadBlock(uploadID, filename string) map[string]any {
 	}
 }
 
+func notionDateOnlyProp(t time.Time, loc *time.Location) map[string]any {
+	if loc == nil {
+		loc = model.ManilaLocation()
+	}
+	return map[string]any{
+		"date": map[string]any{
+			"start": t.In(loc).Format("2006-01-02"),
+		},
+	}
+}
+
+// oversizedFallbackMarker returns a deterministic identifier embedded in
+// oversized fallback callouts so ListBlockChildren can deduplicate them across
+// retries and subsequent section updates.
+func oversizedFallbackMarker(doc model.LessonDocument) string {
+	id := strings.TrimSpace(doc.ID)
+	if id == "" {
+		id = strings.TrimSpace(doc.StorageKey)
+	}
+	if id == "" {
+		id = strings.TrimSpace(doc.Filename)
+	}
+	return "[neolms-oversized:" + id + "]"
+}
+
 // notionOversizedFallbackBlock constructs a safe, non-destructive callout block
 // when a downloaded PDF or image exceeds the configured Notion per-file upload cap.
 func notionOversizedFallbackBlock(doc model.LessonDocument, actualBytes, maxBytes int64, fallbackBaseURL string) map[string]any {
@@ -403,6 +441,7 @@ func notionOversizedFallbackBlock(doc model.LessonDocument, actualBytes, maxByte
 	if doc.StorageKey != "" {
 		fmt.Fprintf(&b, "\nStorage Key: %s", doc.StorageKey)
 	}
+	fmt.Fprintf(&b, "\nRef: %s", oversizedFallbackMarker(doc))
 
 	richText := []map[string]any{
 		{
@@ -430,6 +469,21 @@ func notionOversizedFallbackBlock(doc model.LessonDocument, actualBytes, maxByte
 			"rich_text": richText,
 		},
 	}
+}
+
+func calloutPlainText(c *CalloutBlockData) string {
+	if c == nil {
+		return ""
+	}
+	var b strings.Builder
+	for _, rt := range c.RichText {
+		if rt.PlainText != "" {
+			b.WriteString(rt.PlainText)
+		} else if rt.Text != nil {
+			b.WriteString(rt.Text.Content)
+		}
+	}
+	return b.String()
 }
 
 func detectContentType(filename string, fallback string) string {

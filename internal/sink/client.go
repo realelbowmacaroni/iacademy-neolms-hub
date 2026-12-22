@@ -10,6 +10,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -20,7 +21,7 @@ const (
 	DefaultNotionAPIBaseURL = "https://api.notion.com"
 	// DefaultNotionVersion is the default Notion-Version header.
 	DefaultNotionVersion = "2022-06-28"
-	// DefaultMaxRetries is the default number of retries on transient 429/5xx/network errors.
+	// DefaultMaxRetries is the default number of retries on safe retryable errors.
 	DefaultMaxRetries = 3
 	// DefaultBaseBackoff is the initial exponential backoff delay.
 	DefaultBaseBackoff = 250 * time.Millisecond
@@ -47,7 +48,7 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("notion api %d", e.StatusCode)
 }
 
-// IsRetryable reports whether this Notion API error should be retried.
+// IsRetryable reports whether this Notion API error is retryable for an idempotent request.
 func (e *APIError) IsRetryable() bool {
 	return e.StatusCode == http.StatusTooManyRequests || e.StatusCode >= 500
 }
@@ -58,12 +59,23 @@ type ClientConfig struct {
 	Token         string
 	NotionVersion string
 	HTTPClient    *http.Client
-	MaxRetries    int
-	BaseBackoff   time.Duration
+	// MaxRetries sets retry count for safe/idempotent calls and explicit 429s.
+	// Zero defaults to DefaultMaxRetries; negative disables retries.
+	MaxRetries  int
+	BaseBackoff time.Duration
 }
 
 // NotionClient is a focused HTTP client for Notion's REST and File Upload APIs
-// with exponential backoff, 429 Retry-After handling, and strict context cancellation.
+// with idempotency-aware retry rules, 429 Retry-After handling, and strict
+// context cancellation.
+//
+// Retry policy:
+//   - Safe/idempotent operations (GET, PATCH /v1/pages/{id}, POST /v1/databases/{id}/query)
+//     retry on transport errors, 5xx, and 429 Too Many Requests.
+//   - Non-idempotent write operations (POST /v1/pages, PATCH /v1/blocks/{id}/children,
+//     POST /v1/file_uploads, POST /v1/file_uploads/{id}/send) NEVER blindly retry on
+//     transport errors or ambiguous 5xx responses; they retry ONLY on explicit 429
+//     (pre-execution rate-limit rejection).
 type NotionClient struct {
 	baseURL       string
 	token         string
@@ -161,6 +173,43 @@ type PageResponse struct {
 	URL string `json:"url,omitempty"`
 }
 
+// PageRecord is the page representation returned by GET /v1/pages/{id} and
+// POST /v1/databases/{id}/query.
+type PageRecord struct {
+	ID         string         `json:"id"`
+	URL        string         `json:"url,omitempty"`
+	Cover      *PageCover     `json:"cover,omitempty"`
+	Properties map[string]any `json:"properties,omitempty"`
+}
+
+// RichTextItem is a minimal Notion rich_text item used for inspecting callouts.
+type RichTextItem struct {
+	PlainText string `json:"plain_text,omitempty"`
+	Text      *struct {
+		Content string `json:"content,omitempty"`
+	} `json:"text,omitempty"`
+}
+
+// FileBlockData is the file payload on a Notion file block.
+type FileBlockData struct {
+	Type       string         `json:"type"`
+	FileUpload *FileUploadRef `json:"file_upload,omitempty"`
+	Name       string         `json:"name,omitempty"`
+}
+
+// CalloutBlockData is the callout payload on a Notion callout block.
+type CalloutBlockData struct {
+	RichText []RichTextItem `json:"rich_text,omitempty"`
+}
+
+// BlockRecord is the block representation returned by GET /v1/blocks/{id}/children.
+type BlockRecord struct {
+	ID      string            `json:"id"`
+	Type    string            `json:"type"`
+	File    *FileBlockData    `json:"file,omitempty"`
+	Callout *CalloutBlockData `json:"callout,omitempty"`
+}
+
 // CreateFileUploadRequest is the payload for POST /v1/file_uploads.
 type CreateFileUploadRequest struct {
 	Mode        string `json:"mode"`
@@ -175,10 +224,10 @@ type FileUploadResponse struct {
 	UploadURL string `json:"upload_url,omitempty"`
 }
 
-// CreatePage calls POST /v1/pages.
+// CreatePage calls POST /v1/pages (non-idempotent: retries ONLY on explicit 429).
 func (c *NotionClient) CreatePage(ctx context.Context, req CreatePageRequest) (PageResponse, error) {
 	var resp PageResponse
-	if err := c.doJSON(ctx, http.MethodPost, "/v1/pages", req, &resp); err != nil {
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/pages", req, false, &resp); err != nil {
 		return PageResponse{}, err
 	}
 	if resp.ID == "" {
@@ -187,20 +236,95 @@ func (c *NotionClient) CreatePage(ctx context.Context, req CreatePageRequest) (P
 	return resp, nil
 }
 
-// UpdatePage calls PATCH /v1/pages/{pageID}.
+// GetPage calls GET /v1/pages/{pageID} (idempotent).
+func (c *NotionClient) GetPage(ctx context.Context, pageID string) (PageRecord, error) {
+	if strings.TrimSpace(pageID) == "" {
+		return PageRecord{}, errors.New("page id must not be empty")
+	}
+	var resp PageRecord
+	if err := c.doJSON(ctx, http.MethodGet, "/v1/pages/"+pageID, nil, true, &resp); err != nil {
+		return PageRecord{}, err
+	}
+	return resp, nil
+}
+
+// UpdatePage calls PATCH /v1/pages/{pageID} (idempotent).
 func (c *NotionClient) UpdatePage(ctx context.Context, pageID string, req UpdatePageRequest) (PageResponse, error) {
 	if strings.TrimSpace(pageID) == "" {
 		return PageResponse{}, errors.New("page id must not be empty")
 	}
 	var resp PageResponse
-	if err := c.doJSON(ctx, http.MethodPatch, "/v1/pages/"+pageID, req, &resp); err != nil {
+	if err := c.doJSON(ctx, http.MethodPatch, "/v1/pages/"+pageID, req, true, &resp); err != nil {
 		return PageResponse{}, err
 	}
 	return resp, nil
 }
 
-// AppendBlockChildren calls PATCH /v1/blocks/{blockID}/children, automatically
-// chunking into batches of at most 100 blocks.
+// QueryDatabase calls POST /v1/databases/{databaseID}/query (read-only/idempotent),
+// following pagination cursors until all matching pages are collected.
+func (c *NotionClient) QueryDatabase(ctx context.Context, databaseID string, filter map[string]any) ([]PageRecord, error) {
+	if strings.TrimSpace(databaseID) == "" {
+		return nil, errors.New("database id must not be empty")
+	}
+	var all []PageRecord
+	cursor := ""
+	for {
+		payload := map[string]any{}
+		if len(filter) > 0 {
+			payload["filter"] = filter
+		}
+		if cursor != "" {
+			payload["start_cursor"] = cursor
+		}
+		var resp struct {
+			Results    []PageRecord `json:"results"`
+			HasMore    bool         `json:"has_more"`
+			NextCursor string       `json:"next_cursor"`
+		}
+		if err := c.doJSON(ctx, http.MethodPost, "/v1/databases/"+databaseID+"/query", payload, true, &resp); err != nil {
+			return nil, err
+		}
+		all = append(all, resp.Results...)
+		if !resp.HasMore || resp.NextCursor == "" {
+			break
+		}
+		cursor = resp.NextCursor
+	}
+	return all, nil
+}
+
+// ListBlockChildren calls GET /v1/blocks/{blockID}/children (idempotent),
+// following pagination cursors until all child blocks are collected.
+func (c *NotionClient) ListBlockChildren(ctx context.Context, blockID string) ([]BlockRecord, error) {
+	if strings.TrimSpace(blockID) == "" {
+		return nil, errors.New("block id must not be empty")
+	}
+	var all []BlockRecord
+	cursor := ""
+	for {
+		path := "/v1/blocks/" + blockID + "/children"
+		if cursor != "" {
+			path += "?start_cursor=" + url.QueryEscape(cursor)
+		}
+		var resp struct {
+			Results    []BlockRecord `json:"results"`
+			HasMore    bool          `json:"has_more"`
+			NextCursor string        `json:"next_cursor"`
+		}
+		if err := c.doJSON(ctx, http.MethodGet, path, nil, true, &resp); err != nil {
+			return nil, err
+		}
+		all = append(all, resp.Results...)
+		if !resp.HasMore || resp.NextCursor == "" {
+			break
+		}
+		cursor = resp.NextCursor
+	}
+	return all, nil
+}
+
+// AppendBlockChildren calls PATCH /v1/blocks/{blockID}/children (non-idempotent:
+// retries ONLY on explicit 429), automatically chunking into batches of at most 100 blocks.
 func (c *NotionClient) AppendBlockChildren(ctx context.Context, blockID string, children []any) error {
 	if len(children) == 0 {
 		return nil
@@ -214,20 +338,21 @@ func (c *NotionClient) AppendBlockChildren(ctx context.Context, blockID string, 
 			end = len(children)
 		}
 		payload := map[string]any{"children": children[start:end]}
-		if err := c.doJSON(ctx, http.MethodPatch, "/v1/blocks/"+blockID+"/children", payload, nil); err != nil {
+		if err := c.doJSON(ctx, http.MethodPatch, "/v1/blocks/"+blockID+"/children", payload, false, nil); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// CreateFileUpload initiates a single-part upload via POST /v1/file_uploads.
+// CreateFileUpload initiates a single-part upload via POST /v1/file_uploads
+// (non-idempotent: retries ONLY on explicit 429).
 func (c *NotionClient) CreateFileUpload(ctx context.Context, req CreateFileUploadRequest) (FileUploadResponse, error) {
 	if req.Mode == "" {
 		req.Mode = "single_part"
 	}
 	var resp FileUploadResponse
-	if err := c.doJSON(ctx, http.MethodPost, "/v1/file_uploads", req, &resp); err != nil {
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/file_uploads", req, false, &resp); err != nil {
 		return FileUploadResponse{}, err
 	}
 	if resp.ID == "" {
@@ -236,7 +361,8 @@ func (c *NotionClient) CreateFileUpload(ctx context.Context, req CreateFileUploa
 	return resp, nil
 }
 
-// SendFileUpload uploads file bytes via POST /v1/file_uploads/{uploadID}/send.
+// SendFileUpload uploads file bytes via POST /v1/file_uploads/{uploadID}/send
+// (non-idempotent: retries ONLY on explicit 429).
 func (c *NotionClient) SendFileUpload(ctx context.Context, uploadID, filename, contentType string, data []byte) (FileUploadResponse, error) {
 	if strings.TrimSpace(uploadID) == "" {
 		return FileUploadResponse{}, errors.New("file upload id must not be empty")
@@ -268,7 +394,7 @@ func (c *NotionClient) SendFileUpload(ctx context.Context, uploadID, filename, c
 	mpContentType := writer.FormDataContentType()
 
 	var resp FileUploadResponse
-	if err := c.doWithRetry(ctx, http.MethodPost, "/v1/file_uploads/"+uploadID+"/send", mpContentType, bodyBytes, &resp); err != nil {
+	if err := c.doWithRetry(ctx, http.MethodPost, "/v1/file_uploads/"+uploadID+"/send", mpContentType, bodyBytes, false, &resp); err != nil {
 		return FileUploadResponse{}, err
 	}
 	return resp, nil
@@ -291,7 +417,7 @@ func (c *NotionClient) UploadFile(ctx context.Context, filename, contentType str
 	return created.ID, nil
 }
 
-func (c *NotionClient) doJSON(ctx context.Context, method, path string, reqBody any, out any) error {
+func (c *NotionClient) doJSON(ctx context.Context, method, path string, reqBody any, idempotent bool, out any) error {
 	var bodyBytes []byte
 	if reqBody != nil {
 		var err error
@@ -300,11 +426,11 @@ func (c *NotionClient) doJSON(ctx context.Context, method, path string, reqBody 
 			return fmt.Errorf("marshal notion request %s %s: %w", method, path, err)
 		}
 	}
-	return c.doWithRetry(ctx, method, path, "application/json", bodyBytes, out)
+	return c.doWithRetry(ctx, method, path, "application/json", bodyBytes, idempotent, out)
 }
 
-func (c *NotionClient) doWithRetry(ctx context.Context, method, path, contentType string, bodyBytes []byte, out any) error {
-	url := c.baseURL + path
+func (c *NotionClient) doWithRetry(ctx context.Context, method, path, contentType string, bodyBytes []byte, idempotent bool, out any) error {
+	reqURL := c.baseURL + path
 
 	for attempt := 0; attempt <= c.maxRetries; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -316,7 +442,7 @@ func (c *NotionClient) doWithRetry(ctx context.Context, method, path, contentTyp
 			bodyReader = bytes.NewReader(bodyBytes)
 		}
 
-		req, err := http.NewRequestWithContext(ctx, method, url, bodyReader)
+		req, err := http.NewRequestWithContext(ctx, method, reqURL, bodyReader)
 		if err != nil {
 			return fmt.Errorf("build notion request %s %s: %w", method, path, err)
 		}
@@ -331,7 +457,9 @@ func (c *NotionClient) doWithRetry(ctx context.Context, method, path, contentTyp
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if attempt == c.maxRetries {
+			// Non-idempotent writes must NEVER blindly retry on transport errors
+			// (the server may have already persisted the write before the drop).
+			if !idempotent || attempt == c.maxRetries {
 				return fmt.Errorf("notion %s %s failed after %d attempt(s): %w", method, path, attempt+1, err)
 			}
 			if waitErr := sleepWithContext(ctx, c.backoffDuration(attempt)); waitErr != nil {
@@ -346,7 +474,7 @@ func (c *NotionClient) doWithRetry(ctx context.Context, method, path, contentTyp
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if attempt == c.maxRetries {
+			if !idempotent || attempt == c.maxRetries {
 				return fmt.Errorf("read notion response %s %s: %w", method, path, readErr)
 			}
 			if waitErr := sleepWithContext(ctx, c.backoffDuration(attempt)); waitErr != nil {
@@ -365,7 +493,10 @@ func (c *NotionClient) doWithRetry(ctx context.Context, method, path, contentTyp
 		}
 
 		apiErr := parseAPIError(resp.StatusCode, resp.Header.Get("Retry-After"), respBytes)
-		if !apiErr.IsRetryable() || attempt == c.maxRetries {
+		// Explicit 429 Too Many Requests is a pre-execution rejection and safe to retry.
+		// Ambiguous 5xx responses are ONLY retried for idempotent operations.
+		canRetry := apiErr.StatusCode == http.StatusTooManyRequests || (idempotent && apiErr.StatusCode >= 500)
+		if !canRetry || attempt == c.maxRetries {
 			return apiErr
 		}
 

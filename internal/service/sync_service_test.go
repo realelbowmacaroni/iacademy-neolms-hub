@@ -520,15 +520,135 @@ func (s *inMemoryFullStore) GetDocumentNotionFileUploadID(_ context.Context, doc
 	return s.docUpload[documentID], nil
 }
 
+func validateStudyHubProperties(dbID string, props map[string]any) error {
+	allowedSemesters := map[string]bool{"SM 1": true, "SM 2": true, "Self Study": true}
+	allowedPlannerTypes := map[string]bool{
+		"task": true, "event": true, "study": true, "homework": true,
+		"test": true, "quiz": true, "tracking": true,
+	}
+
+	var schema map[string]string
+	switch dbID {
+	case "db-topics":
+		schema = map[string]string{
+			"Name":     "title",
+			"Semester": "select",
+		}
+	case "db-planner":
+		schema = map[string]string{
+			"Name":            "title",
+			"Due Date":        "date",
+			"learning topics": "relation",
+			"type":            "select",
+			"Done?":           "checkbox",
+		}
+	case "db-notes":
+		schema = map[string]string{
+			"Name":            "title",
+			"learning topics": "relation",
+			"Created Date":    "date",
+		}
+	default:
+		return fmt.Errorf("unknown database_id %q", dbID)
+	}
+
+	for propName, rawVal := range props {
+		expectedKind, ok := schema[propName]
+		if !ok {
+			return fmt.Errorf("unknown or non-LMS property %q for database %s", propName, dbID)
+		}
+		valMap, ok := rawVal.(map[string]any)
+		if !ok {
+			return fmt.Errorf("property %q must be an object", propName)
+		}
+		if _, hasKey := valMap[expectedKind]; !hasKey {
+			return fmt.Errorf("property %q expected type %q, got %v", propName, expectedKind, valMap)
+		}
+		if expectedKind == "select" {
+			selMap, ok := valMap["select"].(map[string]any)
+			if !ok {
+				return fmt.Errorf("select property %q must contain select object", propName)
+			}
+			optName, _ := selMap["name"].(string)
+			switch {
+			case dbID == "db-topics" && propName == "Semester" && !allowedSemesters[optName]:
+				return fmt.Errorf("invalid Semester select option %q", optName)
+			case dbID == "db-planner" && propName == "type" && !allowedPlannerTypes[optName]:
+				return fmt.Errorf("invalid school planner type select option %q", optName)
+			}
+		}
+	}
+	return nil
+}
+
+func matchesNotionFilter(props map[string]any, filter map[string]any) bool {
+	if andRaw, ok := filter["and"].([]any); ok {
+		for _, sub := range andRaw {
+			subMap, ok := sub.(map[string]any)
+			if !ok || !matchesNotionFilter(props, subMap) {
+				return false
+			}
+		}
+		return true
+	}
+	propName, _ := filter["property"].(string)
+	if propName == "" {
+		return true
+	}
+	propVal, ok := props[propName].(map[string]any)
+	if !ok {
+		return false
+	}
+	if titleCond, ok := filter["title"].(map[string]any); ok {
+		want, _ := titleCond["equals"].(string)
+		titleArr, _ := propVal["title"].([]any)
+		var got strings.Builder
+		for _, item := range titleArr {
+			if m, ok := item.(map[string]any); ok {
+				if txt, ok := m["text"].(map[string]any); ok {
+					if c, ok := txt["content"].(string); ok {
+						got.WriteString(c)
+					}
+				} else if pt, ok := m["plain_text"].(string); ok {
+					got.WriteString(pt)
+				}
+			}
+		}
+		return got.String() == want
+	}
+	if relCond, ok := filter["relation"].(map[string]any); ok {
+		wantID, _ := relCond["contains"].(string)
+		relArr, _ := propVal["relation"].([]any)
+		for _, item := range relArr {
+			if m, ok := item.(map[string]any); ok {
+				if id, _ := m["id"].(string); id == wantID {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return true
+}
+
 func TestSyncServiceEndToEndWithStudyHubNotionSink(t *testing.T) {
+	type fakePage struct {
+		ID         string
+		DatabaseID string
+		Properties map[string]any
+		Cover      map[string]any
+		Children   []map[string]any
+	}
+
 	var (
-		mu              sync.Mutex
-		pageSeq         int
-		uploadSeq       int
-		pagesCreated    int
-		pagesUpdated    int
-		uploadsCreated  int
-		failNextPatch   bool
+		mu             sync.Mutex
+		pageSeq        int
+		uploadSeq      int
+		pagesCreated   int
+		pagesUpdated   int
+		uploadsCreated int
+		failNextPatch  bool
+		pages          = make(map[string]*fakePage)
 	)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -537,24 +657,155 @@ func TestSyncServiceEndToEndWithStudyHubNotionSink(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 
 		switch {
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/databases/") && strings.HasSuffix(r.URL.Path, "/query"):
+			dbID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/databases/"), "/query")
+			var qBody map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&qBody)
+			filter, _ := qBody["filter"].(map[string]any)
+			var results []map[string]any
+			for _, p := range pages {
+				if p.DatabaseID != dbID {
+					continue
+				}
+				if filter != nil && !matchesNotionFilter(p.Properties, filter) {
+					continue
+				}
+				entry := map[string]any{
+					"id":         p.ID,
+					"properties": p.Properties,
+				}
+				if p.Cover != nil {
+					entry["cover"] = p.Cover
+				}
+				results = append(results, entry)
+			}
+			if results == nil {
+				results = []map[string]any{}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
+
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/pages":
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"message":"invalid json"}`))
+				return
+			}
+			parent, _ := body["parent"].(map[string]any)
+			dbID, _ := parent["database_id"].(string)
+			props, _ := body["properties"].(map[string]any)
+			if err := validateStudyHubProperties(dbID, props); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"message": err.Error()})
+				return
+			}
 			pageSeq++
 			pagesCreated++
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id": fmt.Sprintf("notion-page-%d", pageSeq),
-			})
+			id := fmt.Sprintf("notion-page-%d", pageSeq)
+			p := &fakePage{
+				ID:         id,
+				DatabaseID: dbID,
+				Properties: props,
+			}
+			if cov, ok := body["cover"].(map[string]any); ok {
+				p.Cover = cov
+			}
+			if rawChildren, ok := body["children"].([]any); ok {
+				for _, ch := range rawChildren {
+					if m, ok := ch.(map[string]any); ok {
+						p.Children = append(p.Children, m)
+					}
+				}
+			}
+			pages[id] = p
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": id})
+
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/pages/"):
+			id := strings.TrimPrefix(r.URL.Path, "/v1/pages/")
+			p, ok := pages[id]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"message":"page not found"}`))
+				return
+			}
+			resp := map[string]any{
+				"id":         p.ID,
+				"properties": p.Properties,
+			}
+			if p.Cover != nil {
+				resp["cover"] = p.Cover
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+
 		case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/v1/pages/"):
 			if failNextPatch {
 				w.WriteHeader(http.StatusInternalServerError)
 				_, _ = w.Write([]byte(`{"message":"simulated notion outage"}`))
 				return
 			}
+			id := strings.TrimPrefix(r.URL.Path, "/v1/pages/")
+			p, ok := pages[id]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"message":"page not found"}`))
+				return
+			}
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"message":"invalid json"}`))
+				return
+			}
+			if props, ok := body["properties"].(map[string]any); ok {
+				if err := validateStudyHubProperties(p.DatabaseID, props); err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					_ = json.NewEncoder(w).Encode(map[string]any{"message": err.Error()})
+					return
+				}
+				for k, v := range props {
+					p.Properties[k] = v
+				}
+			}
+			if cov, ok := body["cover"].(map[string]any); ok {
+				p.Cover = cov
+			}
 			pagesUpdated++
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id": strings.TrimPrefix(r.URL.Path, "/v1/pages/"),
-			})
-		case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/v1/blocks/"):
-			_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": id})
+
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/blocks/") && strings.HasSuffix(r.URL.Path, "/children"):
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/blocks/"), "/children")
+			p, ok := pages[id]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"message":"block not found"}`))
+				return
+			}
+			results := p.Children
+			if results == nil {
+				results = []map[string]any{}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
+
+		case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/v1/blocks/") && strings.HasSuffix(r.URL.Path, "/children"):
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/blocks/"), "/children")
+			p, ok := pages[id]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"message":"block not found"}`))
+				return
+			}
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
+				if rawChildren, ok := body["children"].([]any); ok {
+					for _, ch := range rawChildren {
+						if m, ok := ch.(map[string]any); ok {
+							p.Children = append(p.Children, m)
+						}
+					}
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"results": p.Children})
+
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/file_uploads":
 			uploadSeq++
 			uploadsCreated++
@@ -562,12 +813,14 @@ func TestSyncServiceEndToEndWithStudyHubNotionSink(t *testing.T) {
 				"id":     fmt.Sprintf("notion-upload-%d", uploadSeq),
 				"status": "pending",
 			})
+
 		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/file_uploads/") && strings.HasSuffix(r.URL.Path, "/send"):
 			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/file_uploads/"), "/send")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id":     id,
 				"status": "uploaded",
 			})
+
 		default:
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = w.Write([]byte(`{"message":"unexpected route"}`))

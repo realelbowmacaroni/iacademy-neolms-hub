@@ -13,6 +13,10 @@ import (
 // entities failed to sync while the sink continued processing unaffected entities.
 var ErrPartialSync = errors.New("partial sync failure")
 
+// ErrAmbiguousMatch is returned when pre-create Notion database reconciliation
+// finds more than one matching page and fails closed to prevent duplicates.
+var ErrAmbiguousMatch = errors.New("ambiguous notion page match")
+
 // SyncSink is the pluggable downstream target interface invoked by SyncService
 // after a scraped snapshot has been committed to PostgreSQL.
 type SyncSink interface {

@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-func TestNotionClient_RetriesTransient5xx(t *testing.T) {
+func TestNotionClient_RetriesTransient5xxOnIdempotentCalls(t *testing.T) {
 	var attempts atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := attempts.Add(1)
@@ -43,12 +43,11 @@ func TestNotionClient_RetriesTransient5xx(t *testing.T) {
 		t.Fatalf("NewNotionClient: %v", err)
 	}
 
-	resp, err := client.CreatePage(context.Background(), CreatePageRequest{
-		Parent:     PageParent{DatabaseID: "db-1"},
+	resp, err := client.UpdatePage(context.Background(), "page-123", UpdatePageRequest{
 		Properties: map[string]any{"Name": notionTitleProp("Test")},
 	})
 	if err != nil {
-		t.Fatalf("CreatePage: %v", err)
+		t.Fatalf("UpdatePage: %v", err)
 	}
 	if resp.ID != "page-123" {
 		t.Fatalf("resp.ID = %q, want page-123", resp.ID)
@@ -56,6 +55,77 @@ func TestNotionClient_RetriesTransient5xx(t *testing.T) {
 	if got := attempts.Load(); got != 3 {
 		t.Fatalf("attempts = %d, want 3", got)
 	}
+}
+
+func TestNotionClient_DoesNotRetryNonIdempotentPostOn5xxOrTransportDrop(t *testing.T) {
+	t.Run("5xx_no_retry", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"code":"internal_server_error","message":"ambiguous failure"}`))
+		}))
+		defer srv.Close()
+
+		client, err := NewNotionClient(ClientConfig{
+			BaseURL:     srv.URL,
+			Token:       "test-token",
+			MaxRetries:  3,
+			BaseBackoff: 5 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewNotionClient: %v", err)
+		}
+
+		_, err = client.CreatePage(context.Background(), CreatePageRequest{
+			Parent:     PageParent{DatabaseID: "db-1"},
+			Properties: map[string]any{"Name": notionTitleProp("No Blind Retry")},
+		})
+		if err == nil {
+			t.Fatal("expected error for 500 on CreatePage")
+		}
+		if got := attempts.Load(); got != 1 {
+			t.Fatalf("CreatePage attempts on 500 = %d, want 1 (must not blindly retry non-idempotent POST)", got)
+		}
+	})
+
+	t.Run("transport_drop_no_retry", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Errorf("ResponseWriter does not support Hijacker")
+				return
+			}
+			conn, _, err := hj.Hijack()
+			if err == nil {
+				_ = conn.Close()
+			}
+		}))
+		defer srv.Close()
+
+		client, err := NewNotionClient(ClientConfig{
+			BaseURL:     srv.URL,
+			Token:       "test-token",
+			MaxRetries:  3,
+			BaseBackoff: 5 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewNotionClient: %v", err)
+		}
+
+		_, err = client.CreatePage(context.Background(), CreatePageRequest{
+			Parent:     PageParent{DatabaseID: "db-1"},
+			Properties: map[string]any{"Name": notionTitleProp("Dropped Conn")},
+		})
+		if err == nil {
+			t.Fatal("expected transport error on CreatePage")
+		}
+		if got := attempts.Load(); got != 1 {
+			t.Fatalf("CreatePage attempts on transport drop = %d, want 1 (must not blindly retry)", got)
+		}
+	})
 }
 
 func TestNotionClient_Honors429RetryAfter(t *testing.T) {

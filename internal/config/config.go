@@ -257,7 +257,6 @@ func parseTermMapEnv(key string) (map[string]string, error) {
 		return map[string]string{
 			"Term1": "SM 1",
 			"Term2": "SM 2",
-			"Term3": "SM 3",
 		}, nil
 	}
 	m := make(map[string]string)
