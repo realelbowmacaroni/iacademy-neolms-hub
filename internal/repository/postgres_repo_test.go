@@ -274,5 +274,22 @@ func TestPostgresRepoIntegration(t *testing.T) {
 		if foundAfter.Filename != "week1-slides-rescraped.pdf" {
 			t.Fatalf("Filename after re-scrape = %q, want %q", foundAfter.Filename, "week1-slides-rescraped.pdf")
 		}
+
+		// Explicitly update and read back via DocumentUploadStore methods.
+		const updatedUploadID = "notion-file-upload-updated-999"
+		if err := repo.SetDocumentNotionFileUploadID(ctx, docID, updatedUploadID); err != nil {
+			t.Fatalf("SetDocumentNotionFileUploadID: %v", err)
+		}
+		gotUploadID, err := repo.GetDocumentNotionFileUploadID(ctx, docID)
+		if err != nil {
+			t.Fatalf("GetDocumentNotionFileUploadID: %v", err)
+		}
+		if gotUploadID != updatedUploadID {
+			t.Fatalf("GetDocumentNotionFileUploadID = %q, want %q", gotUploadID, updatedUploadID)
+		}
+		missingUploadID, err := repo.GetDocumentNotionFileUploadID(ctx, "nonexistent-doc-id")
+		if err != nil || missingUploadID != "" {
+			t.Fatalf("GetDocumentNotionFileUploadID(missing) = (%q, %v), want (\"\", nil)", missingUploadID, err)
+		}
 	})
 }
