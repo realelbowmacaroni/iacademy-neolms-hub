@@ -995,6 +995,28 @@ func TestStudyHubNotionSink_SchemaPreflightFailsClosedWhenNEOIDMissing(t *testin
 	}
 }
 
+func TestStudyHubNotionSink_UpfrontPreflightMissingNotesNEOIDProducesZeroWrites(t *testing.T) {
+	srv := newFakeNotionServer(t)
+	// learning topics and school planner BOTH have NEO ID; ONLY notes is missing it.
+	srv.omitNEOIDForDB[testNotesDBID] = true
+	store := newInMemorySyncStore()
+	blobStore, _ := repository.NewLocalBlobStore(t.TempDir())
+	sink := newTestStudyHubSink(t, srv, store, blobStore, nil)
+	snap := buildSyntheticSnapshot(t, blobStore)
+
+	_, err := sink.Sync(context.Background(), snap, model.SnapshotDiff{})
+	if !errors.Is(err, ErrSchemaPreflightFailed) {
+		t.Fatalf("expected ErrSchemaPreflightFailed when notes is missing NEO ID, got %v", err)
+	}
+	if !strings.Contains(err.Error(), testNotesDBID) || !strings.Contains(err.Error(), "NEO ID") {
+		t.Fatalf("expected error to name notes DB and NEO ID, got %q", err.Error())
+	}
+	if srv.createCalls != 0 || srv.updateCalls != 0 || srv.appendCalls != 0 || srv.uploadCalls != 0 || len(srv.pages) != 0 {
+		t.Fatalf("expected ZERO Notion writes across all 3 databases when notes fails upfront preflight, got create=%d update=%d append=%d upload=%d pages=%d",
+			srv.createCalls, srv.updateCalls, srv.appendCalls, srv.uploadCalls, len(srv.pages))
+	}
+}
+
 func TestStudyHubNotionSink_DistinctEntitiesIdenticalNamesSameCourse(t *testing.T) {
 	srv := newFakeNotionServer(t)
 	store := newInMemorySyncStore()

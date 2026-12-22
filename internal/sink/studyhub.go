@@ -200,6 +200,23 @@ func (s *StudyHubNotionSink) Sync(ctx context.Context, snap model.Snapshot, _ mo
 		}
 	}
 
+	// Preflight ALL THREE target Study Hub databases upfront before ANY Notion
+	// write (course/assessment/note create, update, append, or file upload).
+	// If any target database is missing the required `NEO ID` rich_text property,
+	// fail closed immediately with ErrSchemaPreflightFailed and zero writes.
+	for _, dbID := range []string{
+		s.cfg.LearningTopicsDBID,
+		s.cfg.SchoolPlannerDBID,
+		s.cfg.NotesDBID,
+	} {
+		if err := s.ensureSchemaPreflight(ctx, dbID, runState); err != nil {
+			if ctx.Err() != nil {
+				return report, ctx.Err()
+			}
+			return report, err
+		}
+	}
+
 	excludedCourses := make(map[string]bool)
 
 	// 1. Sync active-term courses -> learning topics.
@@ -211,12 +228,6 @@ func (s *StudyHubNotionSink) Sync(ctx context.Context, snap model.Snapshot, _ mo
 			excludedCourses[c.ID] = true
 			report.CoursesSkipped++
 			continue
-		}
-		if err := s.ensureSchemaPreflight(ctx, s.cfg.LearningTopicsDBID, runState); err != nil {
-			if ctx.Err() != nil {
-				return report, ctx.Err()
-			}
-			return report, err
 		}
 		pageID, err := s.syncCourse(ctx, c, runState, &report)
 		if pageID != "" {
@@ -238,12 +249,6 @@ func (s *StudyHubNotionSink) Sync(ctx context.Context, snap model.Snapshot, _ mo
 		if excludedCourses[a.CourseID] {
 			report.AssessmentsSkipped++
 			continue
-		}
-		if err := s.ensureSchemaPreflight(ctx, s.cfg.SchoolPlannerDBID, runState); err != nil {
-			if ctx.Err() != nil {
-				return report, ctx.Err()
-			}
-			return report, err
 		}
 		if err := s.syncAssessment(ctx, a, coursePageIDs[a.CourseID], runState, &report); err != nil {
 			if ctx.Err() != nil {
@@ -276,12 +281,6 @@ func (s *StudyHubNotionSink) Sync(ctx context.Context, snap model.Snapshot, _ mo
 		if hasLesson && excludedCourses[lesson.CourseID] {
 			report.NotesSkipped++
 			continue
-		}
-		if err := s.ensureSchemaPreflight(ctx, s.cfg.NotesDBID, runState); err != nil {
-			if ctx.Err() != nil {
-				return report, ctx.Err()
-			}
-			return report, err
 		}
 		coursePageID := ""
 		lessonTitle := ""
