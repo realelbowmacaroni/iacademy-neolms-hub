@@ -160,8 +160,9 @@ func (s *StudyHubNotionSink) Name() string {
 }
 
 type syncRunState struct {
-	preflightDone map[string]error
-	pageOwners    map[string]model.EntityKey
+	preflightDone     map[string]error
+	pageOwners        map[string]model.EntityKey
+	missingNEOIDPages map[string]bool
 }
 
 // Sync reconciles courses, assessments, and lesson sections from snap into Notion's
@@ -183,9 +184,11 @@ func (s *StudyHubNotionSink) Sync(ctx context.Context, snap model.Snapshot, _ mo
 	}
 
 	coursePageIDs := make(map[string]string)
+	mappedDBs := make(map[string]bool)
 	runState := &syncRunState{
-		preflightDone: make(map[string]error),
-		pageOwners:    make(map[string]model.EntityKey, len(allMappings)),
+		preflightDone:     make(map[string]error),
+		pageOwners:        make(map[string]model.EntityKey, len(allMappings)),
+		missingNEOIDPages: make(map[string]bool),
 	}
 	for _, m := range allMappings {
 		if m.NotionPageID == "" {
@@ -197,6 +200,14 @@ func (s *StudyHubNotionSink) Sync(ctx context.Context, snap model.Snapshot, _ mo
 		}
 		if _, exists := runState.pageOwners[m.NotionPageID]; !exists {
 			runState.pageOwners[m.NotionPageID] = key
+		}
+		switch m.EntityType {
+		case model.EntityTypeCourse:
+			mappedDBs[s.cfg.LearningTopicsDBID] = true
+		case model.EntityTypeAssessment:
+			mappedDBs[s.cfg.SchoolPlannerDBID] = true
+		case model.EntityTypeSection:
+			mappedDBs[s.cfg.NotesDBID] = true
 		}
 	}
 
@@ -210,6 +221,27 @@ func (s *StudyHubNotionSink) Sync(ctx context.Context, snap model.Snapshot, _ mo
 		s.cfg.NotesDBID,
 	} {
 		if err := s.ensureSchemaPreflight(ctx, dbID, runState); err != nil {
+			if ctx.Err() != nil {
+				return report, ctx.Err()
+			}
+			return report, err
+		}
+	}
+
+	// Detect any already-mapped pages whose `NEO ID` property is empty in Notion
+	// (e.g. after a database's `NEO ID` column was dropped and recreated, or a cell
+	// was cleared manually). Intersecting with runState.pageOwners ignores unmapped
+	// manual user rows while ensuring cached-hash skips do not leave mapped pages
+	// without durable identity.
+	for _, dbID := range []string{
+		s.cfg.LearningTopicsDBID,
+		s.cfg.SchoolPlannerDBID,
+		s.cfg.NotesDBID,
+	} {
+		if !mappedDBs[dbID] {
+			continue
+		}
+		if err := s.detectMissingNEOIDPages(ctx, dbID, runState); err != nil {
 			if ctx.Err() != nil {
 				return report, ctx.Err()
 			}
@@ -326,6 +358,28 @@ func (s *StudyHubNotionSink) ensureSchemaPreflight(ctx context.Context, dbID str
 	return nil
 }
 
+// detectMissingNEOIDPages runs one read-only database query for pages with an
+// empty `NEO ID` rich_text value and records only those already tracked in
+// runState.pageOwners so they bypass the cached-hash skip and heal their NEO ID.
+func (s *StudyHubNotionSink) detectMissingNEOIDPages(ctx context.Context, dbID string, runState *syncRunState) error {
+	filter := map[string]any{
+		"property": neoIDPropertyName,
+		"rich_text": map[string]any{
+			"is_empty": true,
+		},
+	}
+	pages, err := s.client.QueryDatabase(ctx, dbID, filter)
+	if err != nil {
+		return fmt.Errorf("query missing %s in database %s: %w", neoIDPropertyName, dbID, err)
+	}
+	for _, p := range pages {
+		if _, mapped := runState.pageOwners[p.ID]; mapped {
+			runState.missingNEOIDPages[p.ID] = true
+		}
+	}
+	return nil
+}
+
 // verifyPageOwnership ensures no other distinct NEO entity is mapped to pageID.
 func (s *StudyHubNotionSink) verifyPageOwnership(pageID string, entityKey model.EntityKey, runState *syncRunState) error {
 	if pageID == "" {
@@ -394,7 +448,9 @@ func (s *StudyHubNotionSink) syncCourse(ctx context.Context, c model.Course, run
 			s.recordError(report, model.EntityTypeCourse, c.ID, "verify_mapping", ownErr)
 			return "", ownErr
 		}
-		if existing.SyncStatus == model.NotionSyncStatusSynced && existing.LastSyncedHash == hash {
+		if existing.SyncStatus == model.NotionSyncStatusSynced &&
+			existing.LastSyncedHash == hash &&
+			!runState.missingNEOIDPages[existing.NotionPageID] {
 			report.CoursesSkipped++
 			return existing.NotionPageID, nil
 		}
@@ -455,6 +511,7 @@ func (s *StudyHubNotionSink) syncCourse(ctx context.Context, c model.Course, run
 			return pageID, err
 		}
 		runState.pageOwners[pageID] = entityKey
+		delete(runState.missingNEOIDPages, pageID)
 		report.CoursesUpdated++
 		return pageID, nil
 	}
@@ -519,7 +576,9 @@ func (s *StudyHubNotionSink) syncAssessment(ctx context.Context, a model.Assessm
 			s.recordError(report, model.EntityTypeAssessment, a.ID, "verify_mapping", ownErr)
 			return ownErr
 		}
-		if existing.SyncStatus == model.NotionSyncStatusSynced && existing.LastSyncedHash == hash {
+		if existing.SyncStatus == model.NotionSyncStatusSynced &&
+			existing.LastSyncedHash == hash &&
+			!runState.missingNEOIDPages[existing.NotionPageID] {
 			report.AssessmentsSkipped++
 			return nil
 		}
@@ -589,6 +648,7 @@ func (s *StudyHubNotionSink) syncAssessment(ctx context.Context, a model.Assessm
 			return err
 		}
 		runState.pageOwners[pageID] = entityKey
+		delete(runState.missingNEOIDPages, pageID)
 		report.AssessmentsUpdated++
 		return nil
 	}
@@ -669,7 +729,9 @@ func (s *StudyHubNotionSink) syncSection(
 			s.recordError(report, model.EntityTypeSection, sec.ID, "verify_mapping", ownErr)
 			return ownErr
 		}
-		if existing.SyncStatus == model.NotionSyncStatusSynced && existing.LastSyncedHash == hash {
+		if existing.SyncStatus == model.NotionSyncStatusSynced &&
+			existing.LastSyncedHash == hash &&
+			!runState.missingNEOIDPages[existing.NotionPageID] {
 			report.NotesSkipped++
 			return nil
 		}

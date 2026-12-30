@@ -678,6 +678,9 @@ func matchesNotionFilter(p *fakeNotionPage, filter map[string]any) bool {
 	}
 	propName, _ := filter["property"].(string)
 	if rtFilter, ok := filter["rich_text"].(map[string]any); ok {
+		if isEmpty, ok := rtFilter["is_empty"].(bool); ok && isEmpty {
+			return extractFakeRichText(p.Properties[propName]) == ""
+		}
 		want, _ := rtFilter["equals"].(string)
 		return extractFakeRichText(p.Properties[propName]) == want
 	}
@@ -1891,5 +1894,158 @@ func TestStudyHubNotionSink_AllowlistAndDenylistAndNoopSink(t *testing.T) {
 	rep, err := noop.Sync(context.Background(), model.Snapshot{}, model.SnapshotDiff{})
 	if err != nil || rep.SinkName != "none" || rep.HasErrors() {
 		t.Fatalf("unexpected NoopSink result: rep=%+v err=%v", rep, err)
+	}
+}
+
+func TestStudyHubNotionSink_RestoresEmptyNEOIDOnMappedPageAfterSchemaRecreate(t *testing.T) {
+	srv := newFakeNotionServer(t)
+	store := newInMemorySyncStore()
+	blobStore, _ := repository.NewLocalBlobStore(t.TempDir())
+	sink := newTestStudyHubSink(t, srv, store, blobStore, nil)
+	snap := buildSyntheticSnapshot(t, blobStore)
+
+	// 1. Initial sync creates course, assessment, and note with NEO IDs.
+	if _, err := sink.Sync(context.Background(), snap, model.SnapshotDiff{}); err != nil {
+		t.Fatalf("initial Sync: %v", err)
+	}
+
+	secMap, _ := store.GetNotionSyncMapping(context.Background(), model.EntityTypeSection, "sec-1")
+	if secMap == nil || secMap.NotionPageID == "" {
+		t.Fatal("expected sec-1 mapping after initial sync")
+	}
+
+	// Add manual edits on sec-1 (Tags, custom cover, manual body note) AND an
+	// unmapped manual row in `notes` that also has an empty NEO ID.
+	const customCoverURL = "https://upload.wikimedia.org/wikipedia/commons/manual-custom-cover.jpg"
+	srv.mu.Lock()
+	secPage := srv.pages[secMap.NotionPageID]
+	secPage.Cover = &PageCover{Type: "external", External: &ExternalFile{URL: customCoverURL}}
+	secPage.Properties["Tags"] = map[string]any{"multi_select": []map[string]any{{"name": "need to review"}}}
+	secPage.Children = append(secPage.Children, map[string]any{
+		"object": "block",
+		"type":   "paragraph",
+		"paragraph": map[string]any{
+			"rich_text": []map[string]any{{"type": "text", "text": map[string]any{"content": "manual note survives"}}},
+		},
+	})
+	// Simulate dropping and recreating `NEO ID` on `notes` (existing page loses its NEO ID value).
+	delete(secPage.Properties, "NEO ID")
+	// Add an unrelated manual note without NEO ID — must remain untouched.
+	manualNoteID := "manual-note-empty-neoid"
+	srv.pages[manualNoteID] = &fakeNotionPage{
+		ID:         manualNoteID,
+		DatabaseID: testNotesDBID,
+		Properties: map[string]any{
+			"Name": map[string]any{"title": []any{map[string]any{"text": map[string]any{"content": "My Manual Study Note"}}}},
+		},
+	}
+	srv.mu.Unlock()
+
+	// 2. Re-sync with IDENTICAL unchanged snapshot (local cached hash still matches!).
+	srv.resetCounts()
+	rep2, err := sink.Sync(context.Background(), snap, model.SnapshotDiff{})
+	if err != nil {
+		t.Fatalf("healing Sync: %v", err)
+	}
+	if rep2.NotesUpdated != 1 || rep2.NotesCreated != 0 {
+		t.Fatalf("expected exactly 1 healed note update and 0 creates, got %+v", rep2)
+	}
+	if rep2.CoursesUpdated != 0 || rep2.AssessmentsUpdated != 0 {
+		t.Fatalf("expected intact course/assessment to stay skipped, got %+v", rep2)
+	}
+	if rep2.FilesUploaded != 0 || srv.uploadCalls != 0 || srv.appendCalls != 0 {
+		t.Fatalf("expected zero file re-uploads or duplicate block appends during NEO ID heal, got uploads=%d appends=%d",
+			srv.uploadCalls, srv.appendCalls)
+	}
+
+	// Verify sec-1 NEO ID was restored AND manual edits (exact Tag value, custom
+	// cover, manual paragraph, single PDF block) survived, while manual note stayed untouched.
+	srv.mu.Lock()
+	healedPage := srv.pages[secMap.NotionPageID]
+	healedNEOID := extractFakeRichText(healedPage.Properties["NEO ID"])
+	healedCover := healedPage.Cover
+	healedTagsRaw := healedPage.Properties["Tags"]
+	healedChildren := append([]any(nil), healedPage.Children...)
+	manualNoteNEOID := extractFakeRichText(srv.pages[manualNoteID].Properties["NEO ID"])
+	srv.mu.Unlock()
+
+	if healedNEOID != "section:sec-1" {
+		t.Fatalf("expected healed NEO ID section:sec-1, got %q", healedNEOID)
+	}
+	if healedCover == nil || healedCover.Type != "external" || healedCover.External == nil || healedCover.External.URL != customCoverURL {
+		t.Fatalf("expected manual custom cover preserved, got %+v", healedCover)
+	}
+	tagsBytes, _ := json.Marshal(healedTagsRaw)
+	var parsedTags struct {
+		MultiSelect []struct {
+			Name string `json:"name"`
+		} `json:"multi_select"`
+	}
+	if err := json.Unmarshal(tagsBytes, &parsedTags); err != nil {
+		t.Fatalf("unmarshal Tags: %v", err)
+	}
+	if len(parsedTags.MultiSelect) != 1 || parsedTags.MultiSelect[0].Name != "need to review" {
+		t.Fatalf("expected exact manual Tag [need to review], got %+v", parsedTags.MultiSelect)
+	}
+	manualParaFound := false
+	pdfBlockCount := 0
+	for _, ch := range healedChildren {
+		b, _ := json.Marshal(ch)
+		if strings.Contains(string(b), "manual note survives") {
+			manualParaFound = true
+		}
+		var blk struct {
+			Type string `json:"type"`
+		}
+		_ = json.Unmarshal(b, &blk)
+		if blk.Type == "file" || blk.Type == "pdf" {
+			pdfBlockCount++
+		}
+	}
+	if !manualParaFound {
+		t.Fatal("expected manual paragraph block to survive NEO ID heal")
+	}
+	if pdfBlockCount != 1 {
+		t.Fatalf("expected exactly 1 PDF/file block after NEO ID heal, got %d", pdfBlockCount)
+	}
+	if manualNoteNEOID != "" {
+		t.Fatalf("expected unmapped manual note to remain untouched (empty NEO ID), got %q", manualNoteNEOID)
+	}
+
+	// 3. Subsequent identical rerun must return to ZERO Notion writes.
+	srv.resetCounts()
+	rep3, err := sink.Sync(context.Background(), snap, model.SnapshotDiff{})
+	if err != nil {
+		t.Fatalf("post-heal rerun Sync: %v", err)
+	}
+	if srv.createCalls != 0 || srv.updateCalls != 0 || srv.appendCalls != 0 || srv.uploadCalls != 0 {
+		t.Fatalf("expected zero Notion writes on post-heal rerun, got create=%d update=%d append=%d upload=%d (rep=%+v)",
+			srv.createCalls, srv.updateCalls, srv.appendCalls, srv.uploadCalls, rep3)
+	}
+
+	// 4. Remove ONLY the local mapping for sec-1 and re-sync: the healed NEO ID
+	// must allow clean adoption of the exact same Notion page with zero duplicates.
+	store.mu.Lock()
+	delete(store.mappings, model.EntityKey{Type: model.EntityTypeSection, ID: "sec-1"})
+	store.mu.Unlock()
+
+	srv.resetCounts()
+	rep4, err := sink.Sync(context.Background(), snap, model.SnapshotDiff{})
+	if err != nil {
+		t.Fatalf("post-heal adoption Sync: %v", err)
+	}
+	if srv.createCalls != 0 || rep4.NotesCreated != 0 {
+		t.Fatalf("expected zero page creations on post-heal adoption, got createCalls=%d rep=%+v", srv.createCalls, rep4)
+	}
+	if srv.uploadCalls != 0 || srv.appendCalls != 0 {
+		t.Fatalf("expected zero file uploads or duplicate block appends on post-heal adoption, got uploads=%d appends=%d",
+			srv.uploadCalls, srv.appendCalls)
+	}
+	adoptedMap, err := store.GetNotionSyncMapping(context.Background(), model.EntityTypeSection, "sec-1")
+	if err != nil || adoptedMap == nil {
+		t.Fatalf("expected sec-1 mapping to be re-populated on adoption, got map=%+v err=%v", adoptedMap, err)
+	}
+	if adoptedMap.NotionPageID != secMap.NotionPageID || adoptedMap.SyncStatus != model.NotionSyncStatusSynced {
+		t.Fatalf("expected adoption of exact original page %s (synced), got %+v", secMap.NotionPageID, adoptedMap)
 	}
 }

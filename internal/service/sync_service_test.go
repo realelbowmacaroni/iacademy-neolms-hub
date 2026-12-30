@@ -599,16 +599,25 @@ func matchesNotionFilter(props map[string]any, filter map[string]any) bool {
 		return true
 	}
 	propVal, ok := props[propName].(map[string]any)
+	if rtCond, isRT := filter["rich_text"].(map[string]any); isRT {
+		if isEmpty, okEmpty := rtCond["is_empty"].(bool); okEmpty && isEmpty {
+			if !ok {
+				return true
+			}
+			return extractRichText(propVal["rich_text"]) == ""
+		}
+		if !ok {
+			return false
+		}
+		want, _ := rtCond["equals"].(string)
+		return extractRichText(propVal["rich_text"]) == want
+	}
 	if !ok {
 		return false
 	}
 	if titleCond, ok := filter["title"].(map[string]any); ok {
 		want, _ := titleCond["equals"].(string)
 		return extractRichText(propVal["title"]) == want
-	}
-	if rtCond, ok := filter["rich_text"].(map[string]any); ok {
-		want, _ := rtCond["equals"].(string)
-		return extractRichText(propVal["rich_text"]) == want
 	}
 	if relCond, ok := filter["relation"].(map[string]any); ok {
 		wantID, _ := relCond["contains"].(string)
