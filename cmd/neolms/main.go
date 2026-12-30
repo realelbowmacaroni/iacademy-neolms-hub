@@ -16,6 +16,7 @@ import (
 	"github.com/realelbowmacaroni/iacademy-neolms-hub/internal/repository"
 	"github.com/realelbowmacaroni/iacademy-neolms-hub/internal/scraper"
 	"github.com/realelbowmacaroni/iacademy-neolms-hub/internal/service"
+	"github.com/realelbowmacaroni/iacademy-neolms-hub/internal/sink"
 )
 
 func main() {
@@ -121,6 +122,7 @@ func runSyncOnce(ctx context.Context, args []string) error {
 		return fmt.Errorf("init sync service: %w", err)
 	}
 
+	var notionStore repository.NotionSyncStore
 	if cfg.DatabaseURL != "" {
 		repo, dbErr := repository.NewPostgresRepo(ctx, cfg.DatabaseURL)
 		if dbErr != nil {
@@ -131,9 +133,16 @@ func runSyncOnce(ctx context.Context, args []string) error {
 			return fmt.Errorf("migrate postgres: %w", migErr)
 		}
 		svc.SetStore(repo)
+		notionStore = repo
 	} else {
 		log.Printf("DATABASE_URL not set; running sync-once without PostgreSQL cache persistence")
 	}
+
+	syncSink, err := buildSyncSink(cfg, notionStore, blobStore)
+	if err != nil {
+		return fmt.Errorf("init sync sink: %w", err)
+	}
+	svc.SetSink(syncSink)
 
 	res, err := svc.SyncOnce(ctx, scraper.ScrapeOptions{
 		CourseID:        *courseID,
@@ -143,9 +152,17 @@ func runSyncOnce(ctx context.Context, args []string) error {
 		SkipAssessments: *skipAssessments,
 	})
 	if err != nil {
+		if res.Status == model.ScrapeRunStatusPartial {
+			logSyncSummary(res, cfg.PDFDir)
+		}
 		return err
 	}
 
+	logSyncSummary(res, cfg.PDFDir)
+	return nil
+}
+
+func logSyncSummary(res service.SyncResult, pdfDir string) {
 	snap := res.Snapshot
 	var storedPDFs, storedImages int
 	for _, doc := range snap.Documents {
@@ -160,11 +177,48 @@ func runSyncOnce(ctx context.Context, args []string) error {
 		}
 	}
 
-	log.Printf("sync-once complete in %s: %d courses, %d lessons, %d sections, %d documents (%d PDFs, %d images in %s), %d assessments (%d total changes)",
+	rep := res.SinkReport
+	log.Printf("sync-once complete (status=%s) in %s: %d courses, %d lessons, %d sections, %d documents (%d PDFs, %d images in %s), %d assessments (%d total changes) | sink=%s (courses +%d/~%d, assessments +%d/~%d, notes +%d/~%d, files uploaded=%d reused=%d fallback=%d, errors=%d)",
+		res.Status,
 		res.Duration.Round(100*time.Millisecond),
 		len(snap.Courses), len(snap.Lessons), len(snap.Sections), len(snap.Documents),
-		storedPDFs, storedImages, cfg.PDFDir, len(snap.Assessments), res.Summary.TotalChanges())
-	return nil
+		storedPDFs, storedImages, pdfDir, len(snap.Assessments), res.Summary.TotalChanges(),
+		rep.SinkName,
+		rep.CoursesCreated, rep.CoursesUpdated,
+		rep.AssessmentsCreated, rep.AssessmentsUpdated,
+		rep.NotesCreated, rep.NotesUpdated,
+		rep.FilesUploaded, rep.FilesReused, rep.FilesFallback,
+		len(rep.Errors))
+}
+
+func buildSyncSink(cfg *config.Config, syncStore repository.NotionSyncStore, blobStore repository.BlobStore) (sink.SyncSink, error) {
+	if err := cfg.ValidateNotionSink(); err != nil {
+		return nil, err
+	}
+	switch cfg.SinkType {
+	case "", "none":
+		return sink.NewNoopSink(), nil
+	case "studyhub":
+		if syncStore == nil {
+			return nil, errors.New("SINK_TYPE=studyhub requires DATABASE_URL for notion_sync_map persistence")
+		}
+		return sink.NewStudyHubNotionSink(sink.StudyHubConfig{
+			Token:              cfg.NotionToken,
+			APIBaseURL:         cfg.NotionAPIBaseURL,
+			LearningTopicsDBID: cfg.NotionLearningTopicsDBID,
+			SchoolPlannerDBID:  cfg.NotionSchoolPlannerDBID,
+			NotesDBID:          cfg.NotionNotesDBID,
+			CourseTemplateID:   cfg.NotionCourseTemplateID,
+			ActiveSemester:     cfg.NotionActiveSemester,
+			TermMap:            cfg.NotionTermMap,
+			CourseAllowlist:    cfg.NotionCourseAllowlist,
+			CourseDenylist:     cfg.NotionCourseDenylist,
+			MaxFileBytes:       cfg.NotionMaxFileBytes,
+			FallbackBaseURL:    cfg.NotionFallbackBaseURL,
+		}, syncStore, blobStore)
+	default:
+		return nil, fmt.Errorf("unsupported SINK_TYPE %q", cfg.SinkType)
+	}
 }
 
 func runMigrate(ctx context.Context, args []string) error {

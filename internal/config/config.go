@@ -9,6 +9,13 @@ import (
 	"strings"
 )
 
+// DefaultNotionAPIBaseURL is the default Notion REST API base URL.
+const DefaultNotionAPIBaseURL = "https://api.notion.com"
+
+// DefaultNotionMaxFileBytes is the default per-file upload cap (20 MiB) for
+// Notion's File Upload API before falling back to a metadata callout.
+const DefaultNotionMaxFileBytes int64 = 20 * 1024 * 1024
+
 // Config holds runtime configuration loaded from environment variables and an optional .env file.
 type Config struct {
 	// NEO LMS settings
@@ -23,13 +30,20 @@ type Config struct {
 	DatabaseURL string
 	PDFDir      string
 
-	// Notion (STUDY Hub) settings
+	// Sink & Notion (Study Hub) settings
+	SinkType                 string
 	NotionToken              string
+	NotionAPIBaseURL         string
 	NotionLearningTopicsDBID string
 	NotionSchoolPlannerDBID  string
 	NotionNotesDBID          string
 	NotionCourseTemplateID   string
 	NotionActiveSemester     string
+	NotionTermMap            map[string]string
+	NotionCourseAllowlist    []string
+	NotionCourseDenylist     []string
+	NotionMaxFileBytes       int64
+	NotionFallbackBaseURL    string
 
 	// Transport settings
 	HTTPAddr string
@@ -54,6 +68,26 @@ func Load(envPaths ...string) (*Config, error) {
 		return nil, err
 	}
 
+	maxFileBytes, err := parsePositiveInt64Env("NOTION_MAX_FILE_BYTES", DefaultNotionMaxFileBytes)
+	if err != nil {
+		return nil, err
+	}
+
+	termMap, err := parseTermMapEnv("NOTION_TERM_MAP")
+	if err != nil {
+		return nil, err
+	}
+
+	notionToken := strings.TrimSpace(os.Getenv("NOTION_TOKEN"))
+	sinkType := strings.ToLower(strings.TrimSpace(os.Getenv("SINK_TYPE")))
+	if sinkType == "" {
+		if notionToken != "" {
+			sinkType = "studyhub"
+		} else {
+			sinkType = "none"
+		}
+	}
+
 	cfg := &Config{
 		NEOBaseURL:  strings.TrimRight(envOrDefault("NEO_BASE_URL", "https://iacademy-college.neolms.com"), "/"),
 		NEOUserID:   os.Getenv("NEO_USERID"),
@@ -65,12 +99,19 @@ func Load(envPaths ...string) (*Config, error) {
 		DatabaseURL: os.Getenv("DATABASE_URL"),
 		PDFDir:      envOrDefault("PDF_DIR", "./data/pdfs"),
 
-		NotionToken:              os.Getenv("NOTION_TOKEN"),
-		NotionLearningTopicsDBID: os.Getenv("NOTION_LEARNING_TOPICS_DB_ID"),
-		NotionSchoolPlannerDBID:  os.Getenv("NOTION_SCHOOL_PLANNER_DB_ID"),
-		NotionNotesDBID:          os.Getenv("NOTION_NOTES_DB_ID"),
-		NotionCourseTemplateID:   os.Getenv("NOTION_COURSE_TEMPLATE_ID"),
+		SinkType:                 sinkType,
+		NotionToken:              notionToken,
+		NotionAPIBaseURL:         strings.TrimRight(envOrDefault("NOTION_API_BASE_URL", DefaultNotionAPIBaseURL), "/"),
+		NotionLearningTopicsDBID: strings.TrimSpace(os.Getenv("NOTION_LEARNING_TOPICS_DB_ID")),
+		NotionSchoolPlannerDBID:  strings.TrimSpace(os.Getenv("NOTION_SCHOOL_PLANNER_DB_ID")),
+		NotionNotesDBID:          strings.TrimSpace(os.Getenv("NOTION_NOTES_DB_ID")),
+		NotionCourseTemplateID:   strings.TrimSpace(os.Getenv("NOTION_COURSE_TEMPLATE_ID")),
 		NotionActiveSemester:     envOrDefault("NOTION_ACTIVE_SEMESTER", "SM 2"),
+		NotionTermMap:            termMap,
+		NotionCourseAllowlist:    parseCSVEnv("NOTION_COURSE_ALLOWLIST"),
+		NotionCourseDenylist:     parseCSVEnv("NOTION_COURSE_DENYLIST"),
+		NotionMaxFileBytes:       maxFileBytes,
+		NotionFallbackBaseURL:    strings.TrimRight(strings.TrimSpace(os.Getenv("NOTION_FALLBACK_BASE_URL")), "/"),
 
 		HTTPAddr: envOrDefault("HTTP_ADDR", "127.0.0.1:3031"),
 	}
@@ -79,7 +120,7 @@ func Load(envPaths ...string) (*Config, error) {
 }
 
 // ValidateFor validates required configuration fields for the given CLI subcommand
-// ("login", "sync-once", or "serve").
+// ("login", "sync-once", "migrate", or "serve").
 func (c *Config) ValidateFor(subcommand string) error {
 	var missing []string
 	require := func(name, val string) {
@@ -110,7 +151,43 @@ func (c *Config) ValidateFor(subcommand string) error {
 	if len(missing) > 0 {
 		return fmt.Errorf("missing required config for %s: %s", subcommand, strings.Join(missing, ", "))
 	}
+
+	if subcommand == "sync-once" || subcommand == "serve" {
+		if err := c.ValidateNotionSink(); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// ValidateNotionSink verifies sink selection and, when SINK_TYPE=studyhub,
+// checks that all required Notion Study Hub credentials and database IDs are set.
+func (c *Config) ValidateNotionSink() error {
+	switch strings.ToLower(strings.TrimSpace(c.SinkType)) {
+	case "", "none":
+		return nil
+	case "studyhub":
+		var missing []string
+		require := func(name, val string) {
+			if strings.TrimSpace(val) == "" {
+				missing = append(missing, name)
+			}
+		}
+		require("NOTION_TOKEN", c.NotionToken)
+		require("NOTION_LEARNING_TOPICS_DB_ID", c.NotionLearningTopicsDBID)
+		require("NOTION_SCHOOL_PLANNER_DB_ID", c.NotionSchoolPlannerDBID)
+		require("NOTION_NOTES_DB_ID", c.NotionNotesDBID)
+		require("NOTION_COURSE_TEMPLATE_ID", c.NotionCourseTemplateID)
+		if len(missing) > 0 {
+			return fmt.Errorf("missing required Notion sink config for SINK_TYPE=studyhub: %s", strings.Join(missing, ", "))
+		}
+		if c.NotionMaxFileBytes <= 0 {
+			return fmt.Errorf("NOTION_MAX_FILE_BYTES must be positive, got %d", c.NotionMaxFileBytes)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported SINK_TYPE %q (supported: none, studyhub)", c.SinkType)
+	}
 }
 
 // ValidateCredentials verifies that NEO_USERID and NEO_PASSWORD are set for
@@ -146,6 +223,57 @@ func parseBoolEnv(key string, fallback bool) (bool, error) {
 		return false, fmt.Errorf("invalid boolean for %s=%q: %w", key, raw, err)
 	}
 	return v, nil
+}
+
+func parsePositiveInt64Env(key string, fallback int64) (int64, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v <= 0 {
+		return 0, fmt.Errorf("invalid positive integer for %s=%q", key, raw)
+	}
+	return v, nil
+}
+
+func parseCSVEnv(key string) []string {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func parseTermMapEnv(key string) (map[string]string, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return map[string]string{
+			"Term1": "SM 1",
+			"Term2": "SM 2",
+		}, nil
+	}
+	m := make(map[string]string)
+	for _, entry := range strings.Split(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(entry, "=")
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if !ok || k == "" || v == "" {
+			return nil, fmt.Errorf("invalid %s entry %q: expected KEY=VALUE", key, entry)
+		}
+		m[k] = v
+	}
+	return m, nil
 }
 
 func loadDotEnv(path string) error {
