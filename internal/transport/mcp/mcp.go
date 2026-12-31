@@ -74,9 +74,14 @@ func (s *Server) HandleMCPPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	clientID := ""
+	if claims, ok := ClaimsFromContext(r.Context()); ok {
+		clientID = claims.ClientID
+	}
+
 	sessionID := strings.TrimSpace(r.Header.Get(mcpSessionHeader))
 	if req.Method != "initialize" && sessionID != "" {
-		if !s.touchSession(sessionID) {
+		if !s.touchSession(sessionID, clientID) {
 			writeJSONRPCError(w, http.StatusNotFound, req.ID, jsonRPCInvalidRequest, "unknown or terminated MCP session", nil)
 			return
 		}
@@ -127,7 +132,11 @@ func (s *Server) HandleMCPDelete(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if !s.deleteSession(sessionID) {
+	clientID := ""
+	if claims, ok := ClaimsFromContext(r.Context()); ok {
+		clientID = claims.ClientID
+	}
+	if !s.deleteSession(sessionID, clientID) {
 		writeJSON(w, http.StatusNotFound, map[string]string{
 			"error": "session not found",
 		})
@@ -243,13 +252,16 @@ func (s *Server) createSession(clientID string) (string, error) {
 	return id, nil
 }
 
-func (s *Server) touchSession(id string) bool {
+func (s *Server) touchSession(id, clientID string) bool {
 	now := s.now()
 	s.sessMu.Lock()
 	defer s.sessMu.Unlock()
 
 	sess, ok := s.sessions[id]
 	if !ok {
+		return false
+	}
+	if sess.ClientID != clientID {
 		return false
 	}
 	if now.Sub(sess.LastSeenAt) >= mcpSessionTTL {
@@ -260,11 +272,12 @@ func (s *Server) touchSession(id string) bool {
 	return true
 }
 
-func (s *Server) deleteSession(id string) bool {
+func (s *Server) deleteSession(id, clientID string) bool {
 	s.sessMu.Lock()
 	defer s.sessMu.Unlock()
 
-	if _, ok := s.sessions[id]; !ok {
+	sess, ok := s.sessions[id]
+	if !ok || sess.ClientID != clientID {
 		return false
 	}
 	delete(s.sessions, id)

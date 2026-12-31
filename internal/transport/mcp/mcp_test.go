@@ -358,3 +358,79 @@ func TestMCPToolsListAndAllToolCalls(t *testing.T) {
 		t.Errorf("trigger_sync ErrSyncInProgress unexpected: %+v", res)
 	}
 }
+
+func TestMCPReadScopeEnforcedAndSessionBoundToClient(t *testing.T) {
+	srv, _ := newTestServer(t, nil)
+
+	// Token with only mcp:sync (no mcp:read) must be rejected on read tools.
+	syncOnlyToken, err := srv.OAuth().SignAccessToken("client-sync-only", ScopeSync)
+	if err != nil {
+		t.Fatalf("SignAccessToken(syncOnly): %v", err)
+	}
+	rec := callMCPJSONRPC(t, srv, syncOnlyToken, "", map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": map[string]any{"name": "list_courses", "arguments": map[string]any{}},
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("list_courses with sync-only token status = %d, want 403; body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Header().Get("WWW-Authenticate"), `scope="mcp:read"`) {
+		t.Errorf("WWW-Authenticate = %q, want scope=\"mcp:read\"", rec.Header().Get("WWW-Authenticate"))
+	}
+
+	// Session created by client-a cannot be used or deleted by client-b.
+	tokenA, err := srv.OAuth().SignAccessToken("client-a", ScopeRead)
+	if err != nil {
+		t.Fatalf("SignAccessToken(client-a): %v", err)
+	}
+	tokenB, err := srv.OAuth().SignAccessToken("client-b", ScopeRead)
+	if err != nil {
+		t.Fatalf("SignAccessToken(client-b): %v", err)
+	}
+
+	initRec := callMCPJSONRPC(t, srv, tokenA, "", map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "initialize",
+		"params": map[string]any{"protocolVersion": mcpProtocolVersion},
+	})
+	if initRec.Code != http.StatusOK {
+		t.Fatalf("initialize status = %d, want 200", initRec.Code)
+	}
+	sessID := initRec.Header().Get(mcpSessionHeader)
+	if sessID == "" {
+		t.Fatalf("missing %s header", mcpSessionHeader)
+	}
+
+	// client-b trying to use client-a's session -> 404.
+	hijackPost := callMCPJSONRPC(t, srv, tokenB, sessID, map[string]any{
+		"jsonrpc": "2.0", "id": 3, "method": "ping",
+	})
+	if hijackPost.Code != http.StatusNotFound {
+		t.Fatalf("cross-client POST with session status = %d, want 404", hijackPost.Code)
+	}
+
+	// client-b trying to DELETE client-a's session -> 404.
+	delReq := httptest.NewRequest(http.MethodDelete, "/mcp", nil)
+	delReq.Header.Set("Authorization", "Bearer "+tokenB)
+	delReq.Header.Set(mcpSessionHeader, sessID)
+	hijackDel := httptest.NewRecorder()
+	srv.ServeHTTP(hijackDel, delReq)
+	if hijackDel.Code != http.StatusNotFound {
+		t.Fatalf("cross-client DELETE session status = %d, want 404", hijackDel.Code)
+	}
+
+	// client-a can still use and then delete its own session.
+	ownPing := callMCPJSONRPC(t, srv, tokenA, sessID, map[string]any{
+		"jsonrpc": "2.0", "id": 4, "method": "ping",
+	})
+	if ownPing.Code != http.StatusOK {
+		t.Fatalf("owner POST with session status = %d, want 200", ownPing.Code)
+	}
+	ownDelReq := httptest.NewRequest(http.MethodDelete, "/mcp", nil)
+	ownDelReq.Header.Set("Authorization", "Bearer "+tokenA)
+	ownDelReq.Header.Set(mcpSessionHeader, sessID)
+	ownDel := httptest.NewRecorder()
+	srv.ServeHTTP(ownDel, ownDelReq)
+	if ownDel.Code != http.StatusNoContent {
+		t.Fatalf("owner DELETE session status = %d, want 204", ownDel.Code)
+	}
+}

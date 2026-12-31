@@ -416,7 +416,7 @@ func (s *Server) handleDownloadDocument(w http.ResponseWriter, r *http.Request) 
 	contentType := detectDocumentContentType(safeName, data)
 	disposition := mime.FormatMediaType("attachment", map[string]string{"filename": safeName})
 	if disposition == "" {
-		disposition = fmt.Sprintf(`attachment; filename="%s"`, safeName)
+		disposition = `attachment; filename="document"`
 	}
 
 	w.Header().Set("Content-Type", contentType)
@@ -533,11 +533,21 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 }
 
 func sanitizeAttachmentFilename(raw, fallbackID string) string {
+	if cleaned := sanitizeFilenameToken(raw); cleaned != "" {
+		return cleaned
+	}
+	if cleaned := sanitizeFilenameToken(fallbackID); cleaned != "" {
+		return cleaned
+	}
+	return "document"
+}
+
+func sanitizeFilenameToken(raw string) string {
 	// Normalize Windows and POSIX path separators before taking the base name.
 	normalized := strings.ReplaceAll(raw, "\\", "/")
 	base := path.Base(strings.TrimSpace(normalized))
 	if base == "." || base == "/" || base == "" {
-		base = ""
+		return ""
 	}
 
 	var b strings.Builder
@@ -549,14 +559,7 @@ func sanitizeAttachmentFilename(raw, fallbackID string) string {
 		b.WriteRune(r)
 	}
 
-	cleaned := strings.Trim(strings.TrimSpace(b.String()), ".")
-	if cleaned == "" {
-		cleaned = strings.TrimSpace(fallbackID)
-	}
-	if cleaned == "" {
-		cleaned = "document"
-	}
-	return cleaned
+	return strings.Trim(strings.TrimSpace(b.String()), ".")
 }
 
 func detectDocumentContentType(filename string, data []byte) string {

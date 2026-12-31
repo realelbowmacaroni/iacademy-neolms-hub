@@ -191,6 +191,18 @@ func toolDefinitions() []ToolDefinition {
 
 func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMessage) (CallToolResult, error) {
 	switch name {
+	case "list_courses", "list_lessons", "get_lesson_sections",
+		"list_assessments", "get_assessment", "search_lms", "get_sync_status":
+		claims, ok := ClaimsFromContext(ctx)
+		if !ok || !claims.HasScope(ScopeRead) {
+			return CallToolResult{}, &insufficientScopeError{
+				RequiredScope: ScopeRead,
+				Message:       fmt.Sprintf("insufficient scope: %s is required to call %s", ScopeRead, name),
+			}
+		}
+	}
+
+	switch name {
 	case "list_courses":
 		return s.toolListCourses(ctx, rawArgs)
 	case "list_lessons":

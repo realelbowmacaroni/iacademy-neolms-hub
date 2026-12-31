@@ -686,6 +686,19 @@ func TestDownloadDocument(t *testing.T) {
 		}
 	})
 
+	t.Run("sanitizes unsafe fallbackID when filename is empty", func(t *testing.T) {
+		got := sanitizeAttachmentFilename("", "bad\r\n\";id/../../x")
+		if strings.ContainsAny(got, "\r\n\"/;\\") || strings.Contains(got, "..") {
+			t.Fatalf("unsafe sanitized fallbackID = %q", got)
+		}
+		if got == "" {
+			t.Fatalf("expected non-empty sanitized filename")
+		}
+		if fallback := sanitizeAttachmentFilename("...", "..."); fallback != "document" {
+			t.Fatalf("sanitizeAttachmentFilename(..., ...) = %q, want document", fallback)
+		}
+	})
+
 	t.Run("404 when document metadata or blob missing", func(t *testing.T) {
 		srv := NewServer(Config{
 			Query: &fakeQueryBackend{

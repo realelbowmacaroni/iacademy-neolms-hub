@@ -157,8 +157,7 @@ func (s *Server) RateLimiter() *RateLimiter {
 func (s *Server) mcpProtected(next http.Handler) http.Handler {
 	rateLimitedNext := s.limiter.Middleware(next)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		authHeader := r.Header.Get("Authorization")
-		if len(authHeader) >= 7 && (authHeader[:7] == "Bearer " || authHeader[:7] == "bearer " || len(authHeader) > 7) {
+		if authHeader := r.Header.Get("Authorization"); authHeader != "" {
 			if claims, err := s.oauth.verifyAuthHeader(authHeader); err == nil {
 				rateLimitedNext.ServeHTTP(w, r.WithContext(ContextWithClaims(r.Context(), claims)))
 				return
