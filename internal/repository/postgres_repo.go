@@ -27,6 +27,7 @@ type PostgresRepo struct {
 // Compile-time checks that PostgresRepo satisfies repository interfaces.
 var (
 	_ SyncStore           = (*PostgresRepo)(nil)
+	_ QueryStore          = (*PostgresRepo)(nil)
 	_ NotionSyncStore     = (*PostgresRepo)(nil)
 	_ DocumentUploadStore = (*PostgresRepo)(nil)
 )
@@ -54,6 +55,14 @@ func (r *PostgresRepo) Close() {
 	if r != nil && r.pool != nil {
 		r.pool.Close()
 	}
+}
+
+// Ping verifies PostgreSQL connectivity using the underlying pgxpool.
+func (r *PostgresRepo) Ping(ctx context.Context) error {
+	if r == nil || r.pool == nil {
+		return errors.New("postgres pool not initialized")
+	}
+	return r.pool.Ping(ctx)
 }
 
 // ListEmbeddedMigrations returns sorted SQL migration filenames from sql/migrations/.
@@ -407,6 +416,40 @@ func (r *PostgresRepo) LatestScrapeRun(ctx context.Context) (*model.ScrapeRun, e
 	return &run, nil
 }
 
+// ListScrapeRuns returns the most recent scrape_runs entries ordered newest-first.
+func (r *PostgresRepo) ListScrapeRuns(ctx context.Context, limit int) ([]model.ScrapeRun, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT id, trigger, started_at, finished_at, status, summary_json, error_text
+		FROM scrape_runs
+		ORDER BY started_at DESC, id DESC
+		LIMIT $1
+	`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list scrape_runs: %w", err)
+	}
+	defer rows.Close()
+
+	var out []model.ScrapeRun
+	for rows.Next() {
+		var run model.ScrapeRun
+		var trigger, status string
+		var summaryBytes []byte
+		if err := rows.Scan(&run.ID, &trigger, &run.StartedAt, &run.FinishedAt, &status, &summaryBytes, &run.ErrorText); err != nil {
+			return nil, fmt.Errorf("scan scrape_run: %w", err)
+		}
+		run.Trigger = model.ScrapeTrigger(trigger)
+		run.Status = model.ScrapeRunStatus(status)
+		if len(summaryBytes) > 0 {
+			run.SummaryJSON = json.RawMessage(summaryBytes)
+		}
+		out = append(out, run)
+	}
+	return out, rows.Err()
+}
+
 // UpsertNotionSyncMapping inserts or updates a mapping in notion_sync_map.
 func (r *PostgresRepo) UpsertNotionSyncMapping(ctx context.Context, m model.NotionSyncMapping) error {
 	status := m.SyncStatus
@@ -520,6 +563,35 @@ func (r *PostgresRepo) ListCourses(ctx context.Context, activeOnly bool) ([]mode
 	}
 	defer rows.Close()
 
+	return scanCourses(rows)
+}
+
+// GetCourse fetches a single cached course by ID, returning ErrNotFound if absent.
+func (r *PostgresRepo) GetCourse(ctx context.Context, courseID string) (*model.Course, error) {
+	var c model.Course
+	var rawBytes []byte
+	err := r.pool.QueryRow(ctx, `
+		SELECT id, raw_title, code, term, schedule, url, is_active,
+		       content_hash, raw_json, first_seen_at, last_scraped_at
+		FROM courses
+		WHERE id = $1
+	`, courseID).Scan(
+		&c.ID, &c.RawTitle, &c.Code, &c.Term, &c.Schedule, &c.URL, &c.IsActive,
+		&c.ContentHash, &rawBytes, &c.FirstSeenAt, &c.LastScrapedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("course %q: %w", courseID, ErrNotFound)
+		}
+		return nil, fmt.Errorf("get course %s: %w", courseID, err)
+	}
+	if len(rawBytes) > 0 {
+		c.RawJSON = json.RawMessage(rawBytes)
+	}
+	return &c, nil
+}
+
+func scanCourses(rows pgx.Rows) ([]model.Course, error) {
 	var out []model.Course
 	for rows.Next() {
 		var c model.Course
@@ -552,6 +624,35 @@ func (r *PostgresRepo) ListLessonsByCourse(ctx context.Context, courseID string)
 	}
 	defer rows.Close()
 
+	return scanLessons(rows)
+}
+
+// GetLesson fetches a single cached lesson by ID, returning ErrNotFound if absent.
+func (r *PostgresRepo) GetLesson(ctx context.Context, lessonID string) (*model.Lesson, error) {
+	var l model.Lesson
+	var rawBytes []byte
+	err := r.pool.QueryRow(ctx, `
+		SELECT id, course_id, title, position, date_label, section_count, url,
+		       content_hash, raw_json, first_seen_at, last_scraped_at
+		FROM lessons
+		WHERE id = $1
+	`, lessonID).Scan(
+		&l.ID, &l.CourseID, &l.Title, &l.Position, &l.DateLabel, &l.SectionCount, &l.URL,
+		&l.ContentHash, &rawBytes, &l.FirstSeenAt, &l.LastScrapedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("lesson %q: %w", lessonID, ErrNotFound)
+		}
+		return nil, fmt.Errorf("get lesson %s: %w", lessonID, err)
+	}
+	if len(rawBytes) > 0 {
+		l.RawJSON = json.RawMessage(rawBytes)
+	}
+	return &l, nil
+}
+
+func scanLessons(rows pgx.Rows) ([]model.Lesson, error) {
 	var out []model.Lesson
 	for rows.Next() {
 		var l model.Lesson
@@ -586,6 +687,44 @@ func (r *PostgresRepo) ListSectionsByLesson(ctx context.Context, lessonID string
 	}
 	defer rows.Close()
 
+	return scanSections(rows)
+}
+
+// GetSection fetches a single cached lesson section by ID, returning ErrNotFound if absent.
+func (r *PostgresRepo) GetSection(ctx context.Context, sectionID string) (*model.LessonSection, error) {
+	var s model.LessonSection
+	var kind string
+	var linksBytes, rawBytes []byte
+	err := r.pool.QueryRow(ctx, `
+		SELECT id, lesson_id, title, position, url, content_kind,
+		       linked_assessment_id, body_markdown, links_json,
+		       cover_image_url, cover_image_storage_key,
+		       content_hash, raw_json, first_seen_at, last_scraped_at
+		FROM lesson_sections
+		WHERE id = $1
+	`, sectionID).Scan(
+		&s.ID, &s.LessonID, &s.Title, &s.Position, &s.URL, &kind,
+		&s.LinkedAssessmentID, &s.BodyMarkdown, &linksBytes,
+		&s.CoverImageURL, &s.CoverImageStorageKey,
+		&s.ContentHash, &rawBytes, &s.FirstSeenAt, &s.LastScrapedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("section %q: %w", sectionID, ErrNotFound)
+		}
+		return nil, fmt.Errorf("get section %s: %w", sectionID, err)
+	}
+	s.ContentKind = model.ContentKind(kind)
+	if len(linksBytes) > 0 {
+		_ = json.Unmarshal(linksBytes, &s.Links)
+	}
+	if len(rawBytes) > 0 {
+		s.RawJSON = json.RawMessage(rawBytes)
+	}
+	return &s, nil
+}
+
+func scanSections(rows pgx.Rows) ([]model.LessonSection, error) {
 	var out []model.LessonSection
 	for rows.Next() {
 		var s model.LessonSection
@@ -626,6 +765,35 @@ func (r *PostgresRepo) ListDocumentsBySection(ctx context.Context, sectionID str
 	}
 	defer rows.Close()
 
+	return scanDocuments(rows)
+}
+
+// GetDocument fetches a single cached lesson document by ID, returning ErrNotFound if absent.
+func (r *PostgresRepo) GetDocument(ctx context.Context, documentID string) (*model.LessonDocument, error) {
+	var d model.LessonDocument
+	var src string
+	err := r.pool.QueryRow(ctx, `
+		SELECT id, section_id, neo_file_id, filename, source, source_url,
+		       page_count, storage_key, size_bytes, sha256,
+		       notion_file_upload_id, discovered_at
+		FROM lesson_documents
+		WHERE id = $1
+	`, documentID).Scan(
+		&d.ID, &d.SectionID, &d.NEOFileID, &d.Filename, &src, &d.SourceURL,
+		&d.PageCount, &d.StorageKey, &d.SizeBytes, &d.SHA256,
+		&d.NotionFileUploadID, &d.DiscoveredAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("document %q: %w", documentID, ErrNotFound)
+		}
+		return nil, fmt.Errorf("get document %s: %w", documentID, err)
+	}
+	d.Source = model.DocumentSource(src)
+	return &d, nil
+}
+
+func scanDocuments(rows pgx.Rows) ([]model.LessonDocument, error) {
 	var out []model.LessonDocument
 	for rows.Next() {
 		var d model.LessonDocument
@@ -721,6 +889,187 @@ func (r *PostgresRepo) ListUpcomingAssessments(ctx context.Context, since time.T
 	}
 	defer rows.Close()
 	return scanAssessments(rows)
+}
+
+// GetAssessment fetches a single cached assessment by ID, returning ErrNotFound if absent.
+func (r *PostgresRepo) GetAssessment(ctx context.Context, assessmentID string) (*model.Assessment, error) {
+	var a model.Assessment
+	var kind, status string
+	var rawBytes []byte
+	err := r.pool.QueryRow(ctx, `
+		SELECT id, course_id, lesson_id, kind, category, title,
+		       description_markdown, url, opens_at, opens_raw,
+		       due_at, due_raw, due_has_time, timer_minutes,
+		       submission_status, submitted_raw,
+		       content_hash, raw_json, first_seen_at, last_scraped_at
+		FROM assessments
+		WHERE id = $1
+	`, assessmentID).Scan(
+		&a.ID, &a.CourseID, &a.LessonID, &kind, &a.Category, &a.Title,
+		&a.DescriptionMarkdown, &a.URL, &a.OpensAt, &a.OpensRaw,
+		&a.DueAt, &a.DueRaw, &a.DueHasTime, &a.TimerMinutes,
+		&status, &a.SubmittedRaw,
+		&a.ContentHash, &rawBytes, &a.FirstSeenAt, &a.LastScrapedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("assessment %q: %w", assessmentID, ErrNotFound)
+		}
+		return nil, fmt.Errorf("get assessment %s: %w", assessmentID, err)
+	}
+	a.Kind = model.AssessmentKind(kind)
+	a.SubmissionStatus = model.SubmissionStatus(status)
+	if len(rawBytes) > 0 {
+		a.RawJSON = json.RawMessage(rawBytes)
+	}
+	return &a, nil
+}
+
+// Search performs safe parameterized ILIKE search across courses, lessons,
+// lesson_sections, assessments, and lesson_documents, capped at limit per entity type.
+func (r *PostgresRepo) Search(ctx context.Context, query string, limit int) (model.SearchResults, error) {
+	trimmed := strings.TrimSpace(query)
+	res := model.SearchResults{
+		Query:       trimmed,
+		Courses:     []model.Course{},
+		Lessons:     []model.Lesson{},
+		Sections:    []model.LessonSection{},
+		Documents:   []model.LessonDocument{},
+		Assessments: []model.Assessment{},
+	}
+	if trimmed == "" {
+		return res, nil
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	pattern := "%" + escapeILIKEPattern(trimmed) + "%"
+
+	courseRows, err := r.pool.Query(ctx, `
+		SELECT id, raw_title, code, term, schedule, url, is_active,
+		       content_hash, raw_json, first_seen_at, last_scraped_at
+		FROM courses
+		WHERE raw_title ILIKE $1 ESCAPE '\'
+		   OR code      ILIKE $1 ESCAPE '\'
+		   OR term      ILIKE $1 ESCAPE '\'
+		   OR schedule  ILIKE $1 ESCAPE '\'
+		ORDER BY is_active DESC, raw_title ASC, id ASC
+		LIMIT $2
+	`, pattern, limit)
+	if err != nil {
+		return model.SearchResults{}, fmt.Errorf("search courses: %w", err)
+	}
+	courses, err := scanCourses(courseRows)
+	courseRows.Close()
+	if err != nil {
+		return model.SearchResults{}, err
+	}
+	if len(courses) > 0 {
+		res.Courses = courses
+	}
+
+	lessonRows, err := r.pool.Query(ctx, `
+		SELECT id, course_id, title, position, date_label, section_count, url,
+		       content_hash, raw_json, first_seen_at, last_scraped_at
+		FROM lessons
+		WHERE title      ILIKE $1 ESCAPE '\'
+		   OR date_label ILIKE $1 ESCAPE '\'
+		ORDER BY course_id ASC, position ASC, id ASC
+		LIMIT $2
+	`, pattern, limit)
+	if err != nil {
+		return model.SearchResults{}, fmt.Errorf("search lessons: %w", err)
+	}
+	lessons, err := scanLessons(lessonRows)
+	lessonRows.Close()
+	if err != nil {
+		return model.SearchResults{}, err
+	}
+	if len(lessons) > 0 {
+		res.Lessons = lessons
+	}
+
+	sectionRows, err := r.pool.Query(ctx, `
+		SELECT id, lesson_id, title, position, url, content_kind,
+		       linked_assessment_id, body_markdown, links_json,
+		       cover_image_url, cover_image_storage_key,
+		       content_hash, raw_json, first_seen_at, last_scraped_at
+		FROM lesson_sections
+		WHERE title         ILIKE $1 ESCAPE '\'
+		   OR body_markdown ILIKE $1 ESCAPE '\'
+		ORDER BY lesson_id ASC, position ASC, id ASC
+		LIMIT $2
+	`, pattern, limit)
+	if err != nil {
+		return model.SearchResults{}, fmt.Errorf("search sections: %w", err)
+	}
+	sections, err := scanSections(sectionRows)
+	sectionRows.Close()
+	if err != nil {
+		return model.SearchResults{}, err
+	}
+	if len(sections) > 0 {
+		res.Sections = sections
+	}
+
+	assessmentRows, err := r.pool.Query(ctx, `
+		SELECT id, course_id, lesson_id, kind, category, title,
+		       description_markdown, url, opens_at, opens_raw,
+		       due_at, due_raw, due_has_time, timer_minutes,
+		       submission_status, submitted_raw,
+		       content_hash, raw_json, first_seen_at, last_scraped_at
+		FROM assessments
+		WHERE title                ILIKE $1 ESCAPE '\'
+		   OR category             ILIKE $1 ESCAPE '\'
+		   OR description_markdown ILIKE $1 ESCAPE '\'
+		ORDER BY due_at ASC NULLS LAST, id ASC
+		LIMIT $2
+	`, pattern, limit)
+	if err != nil {
+		return model.SearchResults{}, fmt.Errorf("search assessments: %w", err)
+	}
+	assessments, err := scanAssessments(assessmentRows)
+	assessmentRows.Close()
+	if err != nil {
+		return model.SearchResults{}, err
+	}
+	if len(assessments) > 0 {
+		res.Assessments = assessments
+	}
+
+	docRows, err := r.pool.Query(ctx, `
+		SELECT id, section_id, neo_file_id, filename, source, source_url,
+		       page_count, storage_key, size_bytes, sha256,
+		       notion_file_upload_id, discovered_at
+		FROM lesson_documents
+		WHERE filename ILIKE $1 ESCAPE '\'
+		ORDER BY discovered_at DESC, id ASC
+		LIMIT $2
+	`, pattern, limit)
+	if err != nil {
+		return model.SearchResults{}, fmt.Errorf("search documents: %w", err)
+	}
+	docs, err := scanDocuments(docRows)
+	docRows.Close()
+	if err != nil {
+		return model.SearchResults{}, err
+	}
+	if len(docs) > 0 {
+		res.Documents = docs
+	}
+
+	return res, nil
+}
+
+// escapeILIKEPattern escapes backslash, percent, and underscore characters so
+// user search queries are matched literally inside an ILIKE pattern with ESCAPE '\'.
+func escapeILIKEPattern(q string) string {
+	r := strings.NewReplacer(
+		`\`, `\\`,
+		`%`, `\%`,
+		`_`, `\_`,
+	)
+	return r.Replace(q)
 }
 
 func scanAssessments(rows pgx.Rows) ([]model.Assessment, error) {
