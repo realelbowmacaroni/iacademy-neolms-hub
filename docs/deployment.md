@@ -72,7 +72,7 @@ Key settings to configure in `.env`:
 | Variable | Recommended Value / Notes |
 | --- | --- |
 | `HTTP_BIND_ADDR` | Set to the VM's **Tailscale IPv4** (`100.x.y.z`) so the internal API and CI `/healthz` check work over Tailscale, or `127.0.0.1` for loopback-only access. **Never set `0.0.0.0`.** |
-| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | Strong random password; `docker-compose.yml` wires `DATABASE_URL` internally to `@postgres:5432`. |
+| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | Strong random **URL-safe** password (e.g., `openssl rand -hex 24`; avoid reserved URL characters `@`, `:`, `/`, `#`, `%`, `?` because `docker-compose.yml` interpolates `POSTGRES_PASSWORD` directly into `DATABASE_URL`). `docker-compose.yml` wires `DATABASE_URL` internally to `@postgres:5432`. |
 | `SINK_TYPE` | `none` during initial isolated testing; `studyhub` once Notion prerequisites are verified. |
 | `MCP_ENABLED` | `true` (automatically enabled when `MCP_PUBLIC_BASE_URL` is set). |
 | `MCP_PUBLIC_BASE_URL` | Public HTTPS origin served by Cloudflare Tunnel (e.g., `https://mcp.example.com`). |
@@ -125,13 +125,17 @@ Headless containers cannot complete interactive Google SSO. Bootstrap the sessio
 
 ## 4. Cloudflare Tunnel (`cloudflared`) Fail-Closed Ingress
 
-1. **Create the active tunnel config from the template:**
+1. **Create the active locally-managed tunnel config and credentials:**
    ```bash
    cd /opt/iacademy-neolms-hub
    cp deploy/cloudflared/config.yml.example deploy/cloudflared/config.yml
    chmod 600 deploy/cloudflared/config.yml
+   # Copy your locally-managed tunnel credentials JSON to deploy/cloudflared/credentials.json
+   chmod 600 deploy/cloudflared/credentials.json
    ```
-   Edit `deploy/cloudflared/config.yml` with your tunnel UUID, credentials path (or use `TUNNEL_TOKEN` if using a remotely-managed tunnel, keeping the exact same ingress rules), and public `hostname`.
+   Edit `deploy/cloudflared/config.yml` with your tunnel UUID and public `hostname` (`credentials-file` is already `/etc/cloudflared/credentials.json`, mounted read-only by `docker-compose.yml`). Both `config.yml` and `credentials.json` are gitignored.
+   > [!NOTE]
+   > `docker-compose.yml` runs `cloudflared` in locally-managed mode (`--config /etc/cloudflared/config.yml`, no `TUNNEL_TOKEN`) so the fail-closed ingress rules are enforced from version-controlled config. Token-based remotely-managed tunnels configure ingress in the Cloudflare Zero Trust dashboard and ignore `--config`.
 
 2. **Confirm the fail-closed ingress allowlist:**
    `deploy/cloudflared/config.yml.example` routes **only** these 7 anchored paths to `http://neolms:3031`:

@@ -49,15 +49,12 @@ services:
     profiles:
       - tunnel
     restart: unless-stopped
+    # Uses a locally-managed tunnel so fail-closed ingress rules live in version-controlled config.
+    # (Remotely-managed TUNNEL_TOKEN tunnels configure ingress in the Cloudflare dashboard and ignore --config.)
     command: tunnel --no-autoupdate --config /etc/cloudflared/config.yml run
-    environment:
-      # Set CLOUDFLARE_TUNNEL_TOKEN in .env for token-based tunnel auth,
-      # or mount your credentials JSON file into /etc/cloudflared/ below.
-      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
     volumes:
       - ./deploy/cloudflared/config.yml:/etc/cloudflared/config.yml:ro
-      # Uncomment if using a locally-managed credentials JSON instead of TUNNEL_TOKEN:
-      # - ./deploy/cloudflared/credentials.json:/etc/cloudflared/credentials.json:ro
+      - ./deploy/cloudflared/credentials.json:/etc/cloudflared/credentials.json:ro
     depends_on:
       neolms:
         condition: service_healthy
