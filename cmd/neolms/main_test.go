@@ -915,3 +915,139 @@ func TestServeLoopShutdownWaitsForActiveManualRefreshBeforeClosingRepo(t *testin
 		t.Fatalf("expected 1 finished error scrape run after cancellation, got %+v", runs)
 	}
 }
+
+// stubStubbornScraper ignores ctx.Done() until releaseCh is closed, exercising
+// the HTTP Shutdown timeout -> forced Close() path while still verifying that
+// serveLoop waits for in-flight handlers before closing downstream resources.
+type stubbornScraper struct {
+	startedCh chan struct{}
+	releaseCh chan struct{}
+}
+
+func (s *stubbornScraper) VerifySession(context.Context) error               { return nil }
+func (s *stubbornScraper) Login(context.Context, scraper.LoginOptions) error { return nil }
+func (s *stubbornScraper) ScrapeLessons(ctx context.Context, opts scraper.ScrapeOptions) (model.Snapshot, error) {
+	return s.Scrape(ctx, opts)
+}
+func (s *stubbornScraper) ScrapeAll(ctx context.Context) (model.Snapshot, error) {
+	return s.Scrape(ctx, scraper.ScrapeOptions{})
+}
+func (s *stubbornScraper) Scrape(_ context.Context, _ scraper.ScrapeOptions) (model.Snapshot, error) {
+	select {
+	case s.startedCh <- struct{}{}:
+	default:
+	}
+	<-s.releaseCh
+	return model.Snapshot{}, errors.New("forced stop after timeout")
+}
+
+func TestServeLoopShutdownTimeoutForcesCloseAndWaitsBeforeClosingRepo(t *testing.T) {
+	store := newMemorySyncQueryStore(nil)
+	store.finishedCh = make(chan struct{}, 1)
+
+	sc := &stubbornScraper{
+		startedCh: make(chan struct{}, 1),
+		releaseCh: make(chan struct{}),
+	}
+
+	syncSvc, err := service.NewSyncService(sc, model.NewDiffEngine())
+	if err != nil {
+		t.Fatalf("NewSyncService: %v", err)
+	}
+	syncSvc.SetStore(store)
+
+	querySvc, err := service.NewQueryService(store, nil)
+	if err != nil {
+		t.Fatalf("NewQueryService: %v", err)
+	}
+	sched, err := service.NewScheduler(syncSvc, service.SchedulerOptions{Interval: 0})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+
+	cfg := &config.Config{HTTPAddr: "127.0.0.1:0", MCPEnabled: false}
+	h, err := buildServeHandler(cfg, querySvc, syncSvc, sched, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("buildServeHandler: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	addrCh := make(chan string, 1)
+	serveDone := make(chan error, 1)
+	go func() {
+		defer store.Close() // mirrors `defer repo.Close()` in runServe
+		serveDone <- serveLoop(ctx, "127.0.0.1:0", h, sched, 50*time.Millisecond, func(addr net.Addr) {
+			addrCh <- addr.String()
+		})
+	}()
+
+	addr := <-addrCh
+
+	reqDone := make(chan struct{})
+	go func() {
+		defer close(reqDone)
+		resp, reqErr := http.Post("http://"+addr+"/refresh", "application/json", nil)
+		if reqErr == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}
+	}()
+
+	select {
+	case <-sc.startedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for POST /refresh to enter stubbornScraper")
+	}
+
+	// Cancel root ctx while handler ignores ctx.Done() past the 50ms shutdownTimeout.
+	cancel()
+
+	// Wait past the 50ms shutdownTimeout and verify serveLoop has NOT returned
+	// (and store has NOT been closed) while the in-flight handler is still running.
+	select {
+	case err := <-serveDone:
+		t.Fatalf("serveLoop returned prematurely while handler was still active: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	store.mu.Lock()
+	closedTooEarly := store.closed
+	store.mu.Unlock()
+	if closedTooEarly {
+		t.Fatal("store was closed before active handler exited")
+	}
+
+	// Now let the stubborn handler unwind; FinishScrapeRun must succeed and
+	// serveLoop must return an error wrapping context.DeadlineExceeded.
+	close(sc.releaseCh)
+
+	var serveErr error
+	select {
+	case serveErr = <-serveDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for serveLoop to finish after handler released")
+	}
+	<-reqDone
+
+	if !errors.Is(serveErr, context.DeadlineExceeded) {
+		t.Fatalf("serveLoop err = %v, want errors.Is(context.DeadlineExceeded)", serveErr)
+	}
+
+	select {
+	case <-store.finishedCh:
+	default:
+		t.Fatal("expected FinishScrapeRun to complete before store.Close()")
+	}
+
+	store.mu.Lock()
+	usedAfterClose := store.usedAfterClose
+	runs := append([]model.ScrapeRun(nil), store.runs...)
+	store.mu.Unlock()
+
+	if usedAfterClose {
+		t.Fatal("database store was accessed after Close() during forced-close shutdown")
+	}
+	if len(runs) != 1 || runs[0].Status != model.ScrapeRunStatusError {
+		t.Fatalf("expected 1 finished error scrape run, got %+v", runs)
+	}
+}

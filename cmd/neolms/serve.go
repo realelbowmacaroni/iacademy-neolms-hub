@@ -184,16 +184,19 @@ func serveLoop(
 	select {
 	case serveErr := <-errCh:
 		runErr = serveErr
-		cancelServe()
 	case <-ctx.Done():
 		log.Printf("shutting down neolms serve...")
-		cancelServe()
-		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownTimeout)
-		defer shutdownCancel()
-		if shutdownErr := httpServer.Shutdown(shutdownCtx); shutdownErr != nil {
-			runErr = fmt.Errorf("http shutdown: %w", shutdownErr)
-			_ = httpServer.Close()
-		}
+	}
+
+	// Unify shutdown across both exit paths: cancel the scheduler and all
+	// in-flight request contexts, then drain HTTP connections (forcing Close
+	// on timeout) before waiting for goroutines to unwind.
+	cancelServe()
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer shutdownCancel()
+	if shutdownErr := httpServer.Shutdown(shutdownCtx); shutdownErr != nil {
+		_ = httpServer.Close()
+		runErr = errors.Join(runErr, fmt.Errorf("http shutdown: %w", shutdownErr))
 	}
 
 	// Wait for both the background scheduler and every in-flight HTTP handler
