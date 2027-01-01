@@ -55,6 +55,26 @@ func callMCPJSONRPC(t *testing.T, srv http.Handler, token, sessionID string, pay
 	return rec
 }
 
+func initMCPSession(t *testing.T, srv http.Handler, token string) string {
+	t.Helper()
+	rec := callMCPJSONRPC(t, srv, token, "", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      "init",
+		"method":  "initialize",
+		"params": map[string]any{
+			"protocolVersion": mcpProtocolVersion,
+		},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("initialize status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	sessionID := rec.Header().Get(mcpSessionHeader)
+	if sessionID == "" {
+		t.Fatalf("missing %s header from initialize", mcpSessionHeader)
+	}
+	return sessionID
+}
+
 func decodeToolResult(t *testing.T, rec *httptest.ResponseRecorder) CallToolResult {
 	t.Helper()
 	if rec.Code != http.StatusOK {
@@ -218,9 +238,11 @@ func TestMCPToolsListAndAllToolCalls(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SignAccessToken sync: %v", err)
 	}
+	readSession := initMCPSession(t, srv, readToken)
+	syncSession := initMCPSession(t, srv, syncToken)
 
 	// 1. tools/list must expose all 8 tools.
-	rec := callMCPJSONRPC(t, srv, readToken, "", map[string]any{
+	rec := callMCPJSONRPC(t, srv, readToken, readSession, map[string]any{
 		"jsonrpc": "2.0",
 		"id":      1,
 		"method":  "tools/list",
@@ -241,14 +263,14 @@ func TestMCPToolsListAndAllToolCalls(t *testing.T) {
 	}
 
 	// 2. list_courses (default active_only=true, then active_only=false).
-	res := decodeToolResult(t, callMCPJSONRPC(t, srv, readToken, "", map[string]any{
+	res := decodeToolResult(t, callMCPJSONRPC(t, srv, readToken, readSession, map[string]any{
 		"jsonrpc": "2.0", "id": 2, "method": "tools/call",
 		"params": map[string]any{"name": "list_courses", "arguments": map[string]any{}},
 	}))
 	if res.IsError || !strings.Contains(res.Content[0].Text, "CS101") || strings.Contains(res.Content[0].Text, "HIST100") {
 		t.Errorf("list_courses default unexpected: %+v", res)
 	}
-	res = decodeToolResult(t, callMCPJSONRPC(t, srv, readToken, "", map[string]any{
+	res = decodeToolResult(t, callMCPJSONRPC(t, srv, readToken, readSession, map[string]any{
 		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
 		"params": map[string]any{"name": "list_courses", "arguments": map[string]any{"active_only": false}},
 	}))
@@ -257,7 +279,7 @@ func TestMCPToolsListAndAllToolCalls(t *testing.T) {
 	}
 
 	// 3. list_lessons
-	res = decodeToolResult(t, callMCPJSONRPC(t, srv, readToken, "", map[string]any{
+	res = decodeToolResult(t, callMCPJSONRPC(t, srv, readToken, readSession, map[string]any{
 		"jsonrpc": "2.0", "id": 4, "method": "tools/call",
 		"params": map[string]any{"name": "list_lessons", "arguments": map[string]any{"course_id": "c1"}},
 	}))
@@ -266,7 +288,7 @@ func TestMCPToolsListAndAllToolCalls(t *testing.T) {
 	}
 
 	// 4. get_lesson_sections (must include attached documents metadata)
-	res = decodeToolResult(t, callMCPJSONRPC(t, srv, readToken, "", map[string]any{
+	res = decodeToolResult(t, callMCPJSONRPC(t, srv, readToken, readSession, map[string]any{
 		"jsonrpc": "2.0", "id": 5, "method": "tools/call",
 		"params": map[string]any{"name": "get_lesson_sections", "arguments": map[string]any{"lesson_id": "l1"}},
 	}))
@@ -275,14 +297,14 @@ func TestMCPToolsListAndAllToolCalls(t *testing.T) {
 	}
 
 	// 5. list_assessments (by course_id and upcoming_only)
-	res = decodeToolResult(t, callMCPJSONRPC(t, srv, readToken, "", map[string]any{
+	res = decodeToolResult(t, callMCPJSONRPC(t, srv, readToken, readSession, map[string]any{
 		"jsonrpc": "2.0", "id": 6, "method": "tools/call",
 		"params": map[string]any{"name": "list_assessments", "arguments": map[string]any{"course_id": "c1"}},
 	}))
 	if res.IsError || !strings.Contains(res.Content[0].Text, "Lab 1") || strings.Contains(res.Content[0].Text, "Essay 1") {
 		t.Errorf("list_assessments by course unexpected: %+v", res)
 	}
-	res = decodeToolResult(t, callMCPJSONRPC(t, srv, readToken, "", map[string]any{
+	res = decodeToolResult(t, callMCPJSONRPC(t, srv, readToken, readSession, map[string]any{
 		"jsonrpc": "2.0", "id": 7, "method": "tools/call",
 		"params": map[string]any{"name": "list_assessments", "arguments": map[string]any{"upcoming_only": true, "limit": 5}},
 	}))
@@ -291,14 +313,14 @@ func TestMCPToolsListAndAllToolCalls(t *testing.T) {
 	}
 
 	// 6. get_assessment (found and not found)
-	res = decodeToolResult(t, callMCPJSONRPC(t, srv, readToken, "", map[string]any{
+	res = decodeToolResult(t, callMCPJSONRPC(t, srv, readToken, readSession, map[string]any{
 		"jsonrpc": "2.0", "id": 8, "method": "tools/call",
 		"params": map[string]any{"name": "get_assessment", "arguments": map[string]any{"assessment_id": "a1"}},
 	}))
 	if res.IsError || !strings.Contains(res.Content[0].Text, "Lab 1") {
 		t.Errorf("get_assessment found unexpected: %+v", res)
 	}
-	res = decodeToolResult(t, callMCPJSONRPC(t, srv, readToken, "", map[string]any{
+	res = decodeToolResult(t, callMCPJSONRPC(t, srv, readToken, readSession, map[string]any{
 		"jsonrpc": "2.0", "id": 9, "method": "tools/call",
 		"params": map[string]any{"name": "get_assessment", "arguments": map[string]any{"assessment_id": "missing"}},
 	}))
@@ -307,7 +329,7 @@ func TestMCPToolsListAndAllToolCalls(t *testing.T) {
 	}
 
 	// 7. search_lms
-	res = decodeToolResult(t, callMCPJSONRPC(t, srv, readToken, "", map[string]any{
+	res = decodeToolResult(t, callMCPJSONRPC(t, srv, readToken, readSession, map[string]any{
 		"jsonrpc": "2.0", "id": 10, "method": "tools/call",
 		"params": map[string]any{"name": "search_lms", "arguments": map[string]any{"query": "merge sort", "limit": 10}},
 	}))
@@ -316,7 +338,7 @@ func TestMCPToolsListAndAllToolCalls(t *testing.T) {
 	}
 
 	// 8. get_sync_status (degraded session/password-change guidance + scheduler)
-	res = decodeToolResult(t, callMCPJSONRPC(t, srv, readToken, "", map[string]any{
+	res = decodeToolResult(t, callMCPJSONRPC(t, srv, readToken, readSession, map[string]any{
 		"jsonrpc": "2.0", "id": 11, "method": "tools/call",
 		"params": map[string]any{"name": "get_sync_status", "arguments": map[string]any{}},
 	}))
@@ -325,7 +347,7 @@ func TestMCPToolsListAndAllToolCalls(t *testing.T) {
 	}
 
 	// 9. trigger_sync without mcp:sync scope -> 403 Forbidden + JSON-RPC error + WWW-Authenticate
-	rec = callMCPJSONRPC(t, srv, readToken, "", map[string]any{
+	rec = callMCPJSONRPC(t, srv, readToken, readSession, map[string]any{
 		"jsonrpc": "2.0", "id": 12, "method": "tools/call",
 		"params": map[string]any{"name": "trigger_sync", "arguments": map[string]any{}},
 	})
@@ -340,7 +362,7 @@ func TestMCPToolsListAndAllToolCalls(t *testing.T) {
 	}
 
 	// 10. trigger_sync with mcp:sync scope -> succeeds with model.ScrapeTriggerMCP.
-	res = decodeToolResult(t, callMCPJSONRPC(t, srv, syncToken, "", map[string]any{
+	res = decodeToolResult(t, callMCPJSONRPC(t, srv, syncToken, syncSession, map[string]any{
 		"jsonrpc": "2.0", "id": 13, "method": "tools/call",
 		"params": map[string]any{"name": "trigger_sync", "arguments": map[string]any{"course_id": "c1"}},
 	}))
@@ -350,7 +372,7 @@ func TestMCPToolsListAndAllToolCalls(t *testing.T) {
 
 	// 11. trigger_sync handles service.ErrSyncInProgress cleanly.
 	syncBackend.err = service.ErrSyncInProgress
-	res = decodeToolResult(t, callMCPJSONRPC(t, srv, syncToken, "", map[string]any{
+	res = decodeToolResult(t, callMCPJSONRPC(t, srv, syncToken, syncSession, map[string]any{
 		"jsonrpc": "2.0", "id": 14, "method": "tools/call",
 		"params": map[string]any{"name": "trigger_sync", "arguments": map[string]any{}},
 	}))
@@ -367,7 +389,8 @@ func TestMCPReadScopeEnforcedAndSessionBoundToClient(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SignAccessToken(syncOnly): %v", err)
 	}
-	rec := callMCPJSONRPC(t, srv, syncOnlyToken, "", map[string]any{
+	syncOnlySession := initMCPSession(t, srv, syncOnlyToken)
+	rec := callMCPJSONRPC(t, srv, syncOnlyToken, syncOnlySession, map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
 		"params": map[string]any{"name": "list_courses", "arguments": map[string]any{}},
 	})
@@ -432,5 +455,129 @@ func TestMCPReadScopeEnforcedAndSessionBoundToClient(t *testing.T) {
 	srv.ServeHTTP(ownDel, ownDelReq)
 	if ownDel.Code != http.StatusNoContent {
 		t.Fatalf("owner DELETE session status = %d, want 204", ownDel.Code)
+	}
+}
+
+func TestMCPStrictSessionIDRequiredAndExpiry(t *testing.T) {
+	srv, now := newTestServer(t, nil)
+	token, err := srv.OAuth().SignAccessToken("client-strict", ScopeRead)
+	if err != nil {
+		t.Fatalf("SignAccessToken: %v", err)
+	}
+
+	// Non-initialize requests without Mcp-Session-Id must be rejected with 400.
+	for _, payload := range []map[string]any{
+		{"jsonrpc": "2.0", "id": 1, "method": "ping"},
+		{"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+		{"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": map[string]any{"name": "list_courses", "arguments": map[string]any{}}},
+		{"jsonrpc": "2.0", "method": "notifications/initialized"},
+	} {
+		rec := callMCPJSONRPC(t, srv, token, "", payload)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("POST /mcp (%v) without Mcp-Session-Id = %d, want 400 (body=%s)", payload["method"], rec.Code, rec.Body.String())
+		}
+	}
+
+	// Unknown session ID returns 404.
+	unknownRec := callMCPJSONRPC(t, srv, token, "mcp_sess_nonexistent", map[string]any{
+		"jsonrpc": "2.0", "id": 4, "method": "ping",
+	})
+	if unknownRec.Code != http.StatusNotFound {
+		t.Fatalf("unknown Mcp-Session-Id status = %d, want 404", unknownRec.Code)
+	}
+
+	// Valid session expires after mcpSessionTTL -> 404.
+	sessID := initMCPSession(t, srv, token)
+	*now = now.Add(mcpSessionTTL + time.Minute)
+	// Re-mint a fresh access token at the advanced clock so we test session expiry specifically.
+	freshToken, err := srv.OAuth().SignAccessToken("client-strict", ScopeRead)
+	if err != nil {
+		t.Fatalf("SignAccessToken(fresh): %v", err)
+	}
+	expiredRec := callMCPJSONRPC(t, srv, freshToken, sessID, map[string]any{
+		"jsonrpc": "2.0", "id": 5, "method": "ping",
+	})
+	if expiredRec.Code != http.StatusNotFound {
+		t.Fatalf("expired Mcp-Session-Id status = %d, want 404", expiredRec.Code)
+	}
+}
+
+func TestMCPRestartBehaviorAndTokenExpiry(t *testing.T) {
+	srv1, now := newTestServer(t, nil)
+
+	// Mint an access token and establish a session on srv1.
+	token, err := srv1.OAuth().SignAccessToken("client-restart", ScopeRead)
+	if err != nil {
+		t.Fatalf("SignAccessToken: %v", err)
+	}
+	sessID := initMCPSession(t, srv1, token)
+
+	// Simulate server restart with the SAME signing secret and clock.
+	srv2, err := NewServer(Config{
+		OAuth: OAuthConfig{
+			BaseURL:        "https://mcp.example.com",
+			SigningSecret:  "super-secret-signing-key-32bytes!",
+			ApprovalSecret: "owner-approval-secret",
+			MaxClients:     5,
+		},
+		RateLimitRPM:   1000,
+		RateLimitBurst: 1000,
+		Query:          &stubQueryBackend{},
+		Now:            func() time.Time { return *now },
+	})
+	if err != nil {
+		t.Fatalf("NewServer(restarted): %v", err)
+	}
+
+	// 1. Old in-memory session is gone after restart -> 404.
+	oldSessRec := callMCPJSONRPC(t, srv2, token, sessID, map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "ping",
+	})
+	if oldSessRec.Code != http.StatusNotFound {
+		t.Fatalf("old session after restart status = %d, want 404", oldSessRec.Code)
+	}
+
+	// 2. Stateless HMAC JWT with same signing secret can re-initialize a fresh session.
+	newSessID := initMCPSession(t, srv2, token)
+	pingRec := callMCPJSONRPC(t, srv2, token, newSessID, map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "ping",
+	})
+	if pingRec.Code != http.StatusOK {
+		t.Fatalf("ping with new session after restart status = %d, want 200", pingRec.Code)
+	}
+
+	// 3. Advancing clock past AccessTokenTTL expires the JWT -> 401 + WWW-Authenticate.
+	*now = now.Add(time.Hour + time.Second)
+	expRec := callMCPJSONRPC(t, srv2, token, newSessID, map[string]any{
+		"jsonrpc": "2.0", "id": 3, "method": "ping",
+	})
+	if expRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expired access token status = %d, want 401", expRec.Code)
+	}
+	if expRec.Header().Get("WWW-Authenticate") == "" {
+		t.Errorf("expired token 401 missing WWW-Authenticate header")
+	}
+
+	// 4. Restarting with a rotated signing secret immediately invalidates prior JWTs -> 401.
+	*now = now.Add(-time.Hour) // back within original TTL
+	srv3, err := NewServer(Config{
+		OAuth: OAuthConfig{
+			BaseURL:        "https://mcp.example.com",
+			SigningSecret:  "rotated-signing-secret-key-32bytes!",
+			ApprovalSecret: "owner-approval-secret",
+		},
+		RateLimitRPM:   1000,
+		RateLimitBurst: 1000,
+		Query:          &stubQueryBackend{},
+		Now:            func() time.Time { return *now },
+	})
+	if err != nil {
+		t.Fatalf("NewServer(rotated): %v", err)
+	}
+	rotRec := callMCPJSONRPC(t, srv3, token, "", map[string]any{
+		"jsonrpc": "2.0", "id": 4, "method": "initialize",
+	})
+	if rotRec.Code != http.StatusUnauthorized {
+		t.Fatalf("token signed with old secret after rotation status = %d, want 401", rotRec.Code)
 	}
 }

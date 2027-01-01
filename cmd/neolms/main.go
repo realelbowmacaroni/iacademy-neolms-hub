@@ -7,10 +7,9 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
-	"net/http"
+	"net"
 	"os"
 	"os/signal"
-	"sync"
 	"syscall"
 	"time"
 
@@ -319,54 +318,10 @@ func runServe(ctx context.Context, args []string) error {
 		return fmt.Errorf("init http handler: %w", err)
 	}
 
-	serveCtx, cancelServe := context.WithCancel(ctx)
-	defer cancelServe()
-
-	var wg sync.WaitGroup
-	if scheduler.Enabled() {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			scheduler.Run(serveCtx)
-		}()
-	}
-
-	httpServer := &http.Server{
-		Addr:              cfg.HTTPAddr,
-		Handler:           handler,
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		IdleTimeout:       120 * time.Second,
-	}
-
-	errCh := make(chan error, 1)
-	go func() {
-		if serveErr := httpServer.ListenAndServe(); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
-			errCh <- serveErr
-		}
-		close(errCh)
-	}()
-
-	log.Printf("neolms serve listening on %s (mcp=%t, sync_interval=%s, sync_on_startup=%t, sink=%s)",
-		cfg.HTTPAddr, cfg.MCPEnabled, cfg.SyncInterval, cfg.SyncOnStartup, syncSink.Name())
-
-	var runErr error
-	select {
-	case serveErr := <-errCh:
-		runErr = serveErr
-		cancelServe()
-	case <-ctx.Done():
-		log.Printf("shutting down neolms serve...")
-		cancelServe()
-		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer shutdownCancel()
-		if shutdownErr := httpServer.Shutdown(shutdownCtx); shutdownErr != nil {
-			runErr = fmt.Errorf("http shutdown: %w", shutdownErr)
-		}
-	}
-
-	wg.Wait()
-	return runErr
+	return serveLoop(ctx, cfg.HTTPAddr, handler, scheduler, defaultServeShutdownTimeout, func(addr net.Addr) {
+		log.Printf("neolms serve listening on %s (mcp=%t, sync_interval=%s, sync_on_startup=%t, sink=%s)",
+			addr.String(), cfg.MCPEnabled, cfg.SyncInterval, cfg.SyncOnStartup, syncSink.Name())
+	})
 }
 
 // newScraper constructs the configured Scraper backend.

@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"log/slog"
+	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/realelbowmacaroni/iacademy-neolms-hub/internal/config"
@@ -107,6 +110,98 @@ func buildServeHandler(
 	}
 
 	return rootMux, nil
+}
+
+// defaultServeShutdownTimeout bounds graceful HTTP draining on SIGINT/SIGTERM.
+const defaultServeShutdownTimeout = 15 * time.Second
+
+// inFlightMiddleware tracks active HTTP requests in wg so serveLoop can wait
+// for all cancelled handlers to unwind before closing downstream resources
+// (such as the PostgreSQL pool).
+func inFlightMiddleware(next http.Handler, wg *sync.WaitGroup) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wg.Add(1)
+		defer wg.Done()
+		next.ServeHTTP(w, r)
+	})
+}
+
+// serveLoop starts the HTTP listener and optional background scheduler, cancels
+// both the scheduler and all in-flight HTTP request contexts (via BaseContext)
+// when ctx is cancelled or the listener exits, and waits for both the scheduler
+// and all active HTTP handlers to finish before returning.
+func serveLoop(
+	ctx context.Context,
+	addr string,
+	handler http.Handler,
+	scheduler *service.Scheduler,
+	shutdownTimeout time.Duration,
+	onListen func(net.Addr),
+) error {
+	if shutdownTimeout <= 0 {
+		shutdownTimeout = defaultServeShutdownTimeout
+	}
+
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", addr, err)
+	}
+	if onListen != nil {
+		onListen(ln.Addr())
+	}
+
+	serveCtx, cancelServe := context.WithCancel(ctx)
+	defer cancelServe()
+
+	var schedWG sync.WaitGroup
+	if scheduler != nil && scheduler.Enabled() {
+		schedWG.Add(1)
+		go func() {
+			defer schedWG.Done()
+			scheduler.Run(serveCtx)
+		}()
+	}
+
+	var inFlightWG sync.WaitGroup
+	httpServer := &http.Server{
+		Addr:              addr,
+		Handler:           inFlightMiddleware(handler, &inFlightWG),
+		BaseContext:       func(net.Listener) context.Context { return serveCtx },
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		if serveErr := httpServer.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			errCh <- serveErr
+		}
+		close(errCh)
+	}()
+
+	var runErr error
+	select {
+	case serveErr := <-errCh:
+		runErr = serveErr
+		cancelServe()
+	case <-ctx.Done():
+		log.Printf("shutting down neolms serve...")
+		cancelServe()
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer shutdownCancel()
+		if shutdownErr := httpServer.Shutdown(shutdownCtx); shutdownErr != nil {
+			runErr = fmt.Errorf("http shutdown: %w", shutdownErr)
+			_ = httpServer.Close()
+		}
+	}
+
+	// Wait for both the background scheduler and every in-flight HTTP handler
+	// (whose request context was cancelled via BaseContext) to exit before
+	// returning so callers can safely close PostgreSQL without racing.
+	schedWG.Wait()
+	inFlightWG.Wait()
+	return runErr
 }
 
 // --- httpapi adapters ---

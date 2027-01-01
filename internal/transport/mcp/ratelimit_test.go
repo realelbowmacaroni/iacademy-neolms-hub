@@ -81,13 +81,30 @@ func TestRateLimiterHTTP429OnMCPAndOAuth(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SignAccessToken: %v", err)
 	}
+	var sessionID string
 	for i := 1; i <= 3; i++ {
-		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+		body := `{"jsonrpc":"2.0","id":1,"method":"ping"}`
+		if i == 1 {
+			body = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`
+		}
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
 		req.RemoteAddr = "203.0.113.99:50000"
 		req.Header.Set("Authorization", "Bearer "+token)
+		if sessionID != "" {
+			req.Header.Set(mcpSessionHeader, sessionID)
+		}
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
-		if i <= 2 && rec.Code != http.StatusOK {
+		if i == 1 {
+			if rec.Code != http.StatusOK {
+				t.Fatalf("mcp initialize status = %d, want 200", rec.Code)
+			}
+			sessionID = rec.Header().Get(mcpSessionHeader)
+			if sessionID == "" {
+				t.Fatal("expected Mcp-Session-Id from initialize")
+			}
+		}
+		if i == 2 && rec.Code != http.StatusOK {
 			t.Fatalf("mcp ping #%d status = %d, want 200", i, rec.Code)
 		}
 		if i == 3 {

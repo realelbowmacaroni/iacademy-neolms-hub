@@ -80,7 +80,11 @@ func (s *Server) HandleMCPPost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sessionID := strings.TrimSpace(r.Header.Get(mcpSessionHeader))
-	if req.Method != "initialize" && sessionID != "" {
+	if req.Method != "initialize" {
+		if sessionID == "" {
+			writeJSONRPCError(w, http.StatusBadRequest, req.ID, jsonRPCInvalidRequest, "missing required Mcp-Session-Id header; call initialize first", nil)
+			return
+		}
 		if !s.touchSession(sessionID, clientID) {
 			writeJSONRPCError(w, http.StatusNotFound, req.ID, jsonRPCInvalidRequest, "unknown or terminated MCP session", nil)
 			return
