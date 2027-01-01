@@ -4,7 +4,27 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
+
+func clearAllOptionalEnv(t *testing.T) {
+	t.Helper()
+	clearNotionEnv(t)
+	for _, key := range []string{
+		"DATABASE_URL",
+		"SYNC_INTERVAL",
+		"SYNC_ON_STARTUP",
+		"MCP_ENABLED",
+		"MCP_PUBLIC_BASE_URL",
+		"MCP_OAUTH_ISSUER",
+		"MCP_OAUTH_APPROVAL_SECRET",
+		"MCP_OAUTH_SIGNING_SECRET",
+		"MCP_OAUTH_TOKEN_TTL",
+		"MCP_RATE_LIMIT_RPM",
+	} {
+		t.Setenv(key, "")
+	}
+}
 
 func clearNotionEnv(t *testing.T) {
 	t.Helper()
@@ -135,5 +155,150 @@ func TestLoadRejectsInvalidNotionEnv(t *testing.T) {
 	t.Setenv("NOTION_TERM_MAP", "bad-entry-without-equals")
 	if _, err := Load(filepath.Join(t.TempDir(), "nonexistent.env")); err == nil {
 		t.Fatalf("expected error for malformed NOTION_TERM_MAP")
+	}
+}
+
+func TestLoadSchedulerAndMCPDefaults(t *testing.T) {
+	clearAllOptionalEnv(t)
+
+	cfg, err := Load(filepath.Join(t.TempDir(), "nonexistent.env"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.SyncInterval != DefaultSyncInterval {
+		t.Fatalf("SyncInterval = %s, want %s", cfg.SyncInterval, DefaultSyncInterval)
+	}
+	if cfg.SyncOnStartup {
+		t.Fatalf("SyncOnStartup = true, want false")
+	}
+	if cfg.MCPEnabled {
+		t.Fatalf("MCPEnabled = true, want false when MCP_PUBLIC_BASE_URL unset")
+	}
+	if cfg.MCPOAuthTokenTTL != DefaultMCPOAuthTokenTTL {
+		t.Fatalf("MCPOAuthTokenTTL = %s, want %s", cfg.MCPOAuthTokenTTL, DefaultMCPOAuthTokenTTL)
+	}
+	if cfg.MCPRateLimitRPM != DefaultMCPRateLimitRPM {
+		t.Fatalf("MCPRateLimitRPM = %d, want %d", cfg.MCPRateLimitRPM, DefaultMCPRateLimitRPM)
+	}
+}
+
+func TestLoadSchedulerAndMCPOverrides(t *testing.T) {
+	clearAllOptionalEnv(t)
+	t.Setenv("DATABASE_URL", "postgres://user:pass@localhost:5432/neolms")
+	t.Setenv("SYNC_INTERVAL", "0")
+	t.Setenv("SYNC_ON_STARTUP", "true")
+	t.Setenv("MCP_PUBLIC_BASE_URL", "https://mcp.example.com/")
+	t.Setenv("MCP_OAUTH_APPROVAL_SECRET", "approval-secret")
+	t.Setenv("MCP_OAUTH_SIGNING_SECRET", "signing-secret")
+	t.Setenv("MCP_OAUTH_TOKEN_TTL", "2h")
+	t.Setenv("MCP_RATE_LIMIT_RPM", "120")
+
+	cfg, err := Load(filepath.Join(t.TempDir(), "nonexistent.env"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.SyncInterval != 0 {
+		t.Fatalf("SyncInterval = %s, want 0", cfg.SyncInterval)
+	}
+	if !cfg.SyncOnStartup {
+		t.Fatalf("SyncOnStartup = false, want true")
+	}
+	if !cfg.MCPEnabled {
+		t.Fatalf("MCPEnabled = false, want true when MCP_PUBLIC_BASE_URL is set")
+	}
+	if cfg.MCPPublicBaseURL != "https://mcp.example.com" {
+		t.Fatalf("MCPPublicBaseURL = %q, want trailing slash trimmed", cfg.MCPPublicBaseURL)
+	}
+	if cfg.MCPOAuthIssuer != "https://mcp.example.com" {
+		t.Fatalf("MCPOAuthIssuer = %q, want default to MCPPublicBaseURL", cfg.MCPOAuthIssuer)
+	}
+	if cfg.MCPOAuthTokenTTL != 2*time.Hour {
+		t.Fatalf("MCPOAuthTokenTTL = %s, want 2h", cfg.MCPOAuthTokenTTL)
+	}
+	if cfg.MCPRateLimitRPM != 120 {
+		t.Fatalf("MCPRateLimitRPM = %d, want 120", cfg.MCPRateLimitRPM)
+	}
+	if err := cfg.ValidateFor("serve"); err != nil {
+		t.Fatalf("ValidateFor(serve) failed: %v", err)
+	}
+
+	// Explicit MCP_ENABLED=false overrides MCP_PUBLIC_BASE_URL presence.
+	t.Setenv("MCP_ENABLED", "false")
+	t.Setenv("MCP_OAUTH_APPROVAL_SECRET", "")
+	t.Setenv("MCP_OAUTH_SIGNING_SECRET", "")
+	cfgDisabled, err := Load(filepath.Join(t.TempDir(), "nonexistent.env"))
+	if err != nil {
+		t.Fatalf("Load with MCP_ENABLED=false: %v", err)
+	}
+	if cfgDisabled.MCPEnabled {
+		t.Fatalf("MCPEnabled = true, want false when explicitly disabled")
+	}
+	if err := cfgDisabled.ValidateFor("serve"); err != nil {
+		t.Fatalf("ValidateFor(serve) with MCP disabled failed: %v", err)
+	}
+}
+
+func TestValidateForServeChecksDatabaseAndMCP(t *testing.T) {
+	clearAllOptionalEnv(t)
+
+	cfg, err := Load(filepath.Join(t.TempDir(), "nonexistent.env"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if err := cfg.ValidateFor("serve"); err == nil || !strings.Contains(err.Error(), "DATABASE_URL") {
+		t.Fatalf("ValidateFor(serve) without DATABASE_URL = %v, want DATABASE_URL error", err)
+	}
+
+	cfg.DatabaseURL = "postgres://localhost:5432/neolms"
+	if err := cfg.ValidateFor("serve"); err != nil {
+		t.Fatalf("ValidateFor(serve) with DATABASE_URL and MCP disabled failed: %v", err)
+	}
+
+	cfg.MCPEnabled = true
+	if err := cfg.ValidateFor("serve"); err == nil ||
+		!strings.Contains(err.Error(), "MCP_PUBLIC_BASE_URL") ||
+		!strings.Contains(err.Error(), "MCP_OAUTH_APPROVAL_SECRET") ||
+		!strings.Contains(err.Error(), "MCP_OAUTH_SIGNING_SECRET") {
+		t.Fatalf("ValidateFor(serve) with incomplete MCP config = %v, want missing MCP fields error", err)
+	}
+
+	cfg.MCPPublicBaseURL = "https://mcp.example.com"
+	cfg.MCPOAuthApprovalSecret = "approval"
+	cfg.MCPOAuthSigningSecret = "signing"
+	cfg.MCPOAuthTokenTTL = 0
+	if err := cfg.ValidateFor("serve"); err == nil || !strings.Contains(err.Error(), "MCP_OAUTH_TOKEN_TTL") {
+		t.Fatalf("ValidateFor(serve) with zero MCP_OAUTH_TOKEN_TTL = %v, want TTL error", err)
+	}
+
+	cfg.MCPOAuthTokenTTL = time.Hour
+	cfg.MCPRateLimitRPM = 0
+	if err := cfg.ValidateFor("serve"); err == nil || !strings.Contains(err.Error(), "MCP_RATE_LIMIT_RPM") {
+		t.Fatalf("ValidateFor(serve) with zero MCP_RATE_LIMIT_RPM = %v, want RPM error", err)
+	}
+}
+
+func TestLoadRejectsInvalidSchedulerAndMCPEnv(t *testing.T) {
+	cases := []struct {
+		key string
+		val string
+	}{
+		{"SYNC_INTERVAL", "-5m"},
+		{"SYNC_INTERVAL", "not-a-duration"},
+		{"SYNC_ON_STARTUP", "maybe"},
+		{"MCP_ENABLED", "definitely"},
+		{"MCP_OAUTH_TOKEN_TTL", "0s"},
+		{"MCP_OAUTH_TOKEN_TTL", "-1h"},
+		{"MCP_RATE_LIMIT_RPM", "0"},
+		{"MCP_RATE_LIMIT_RPM", "-10"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.key+"="+tc.val, func(t *testing.T) {
+			clearAllOptionalEnv(t)
+			t.Setenv(tc.key, tc.val)
+			if _, err := Load(filepath.Join(t.TempDir(), "nonexistent.env")); err == nil {
+				t.Fatalf("expected error for %s=%q, got nil", tc.key, tc.val)
+			}
+		})
 	}
 }

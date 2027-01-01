@@ -90,10 +90,10 @@ iacademy-neolms-hub/
 
 - [x] **Block 1 — Go skeleton & sign-in:** 4-layer module layout, `ReadOnlyPolicy`, `chromedp` session persistence, headless credential login & headed SSO `login`.
 - [x] **Block 2 — Lessons & FlowPaper PDFs:** `#user-menu` course discovery, 2-level lessons → sections scraper, HTML-to-Markdown conversion, FlowPaper PDF & inline image capture to `sha256` `BlobStore`.
-- [ ] **Block 3 — Assessments & diffing:** Unified 4-type assessments scraper, year-inferring `Asia/Manila` date parser, `ContentHash` + `DiffEngine`.
-- [ ] **Block 4 — PostgreSQL cache:** Docker Compose + Postgres 16, SQL migrations, `PostgresRepo` (`pgxpool`), `scrape_runs` audit log.
-- [ ] **Block 5 — Notion `StudyHubNotionSink`:** Non-destructive sync (`learning topics`, `school planner`, `notes`), `template_id` auto-creation, Notion File Upload API.
-- [ ] **Block 6 — Scheduler, HTTP API & `/mcp`:** Cron + mutex orchestration, Tailscale internal API, `/mcp` Streamable HTTP with OAuth 2.1 + PKCE + rate limiting.
+- [x] **Block 3 — Assessments & diffing:** Unified 4-type assessments scraper, year-inferring `Asia/Manila` date parser, `ContentHash` + `DiffEngine`.
+- [x] **Block 4 — PostgreSQL cache:** Docker Compose + Postgres 16, SQL migrations, `PostgresRepo` (`pgxpool`), `scrape_runs` audit log.
+- [x] **Block 5 — Notion `StudyHubNotionSink`:** Non-destructive sync (`learning topics`, `school planner`, `notes`), `template_id` auto-creation, Notion File Upload API.
+- [x] **Block 6 — Scheduler, HTTP API & `/mcp`:** Cron + mutex orchestration, Tailscale internal API, `/mcp` Streamable HTTP with OAuth 2.1 + PKCE + rate limiting.
 - [ ] **Block 7 — Proxmox VM deployment:** Multi-stage Docker image (Go + Chromium), GitHub Actions → GHCR → ephemeral Tailscale SSH deploy, `cloudflared` ingress (`/mcp` only).
 
 ---
@@ -127,9 +127,29 @@ go run ./cmd/neolms sync-once
 # Restrict a scrape to a single course ID and/or cap lessons per course
 go run ./cmd/neolms sync-once --course=<class_id> --limit=<n>
 
+# Apply PostgreSQL migrations
+go run ./cmd/neolms migrate
+
+# Start the internal HTTP API, optional /mcp server, and background scheduler
+go run ./cmd/neolms serve
+
 # Run the full test suite with race detector
 go test -race ./...
 ```
+
+### Internal HTTP API & `/mcp` Server (`neolms serve`)
+
+`neolms serve` runs PostgreSQL migrations, starts the background sync scheduler (`SYNC_INTERVAL`, `SYNC_ON_STARTUP`), and serves:
+
+- **Internal HTTP API (Tailscale / private):**
+  - `GET /healthz`, `GET /status` (`/api/v1/status`), `POST /refresh` (`/api/v1/refresh`)
+  - `GET /api/v1/courses`, `/api/v1/courses/{courseID}`, `/api/v1/courses/{courseID}/lessons`
+  - `GET /api/v1/lessons/{lessonID}/sections`, `/api/v1/sections/{sectionID}/documents`, `/api/v1/documents/{documentID}/download`
+  - `GET /api/v1/courses/{courseID}/assessments`, `/api/v1/assessments/upcoming`, `/api/v1/assessments/{assessmentID}`
+  - `GET /api/v1/search?q=<query>&limit=<n>`
+- **Public Streamable HTTP MCP + OAuth 2.1 + PKCE (`MCP_ENABLED=true`):**
+  - Configure `MCP_PUBLIC_BASE_URL`, `MCP_OAUTH_APPROVAL_SECRET`, and `MCP_OAUTH_SIGNING_SECRET` (plus optional `MCP_OAUTH_ISSUER`, `MCP_OAUTH_TOKEN_TTL`, `MCP_RATE_LIMIT_RPM`) in `.env`.
+  - Exposes RFC 9728/8414 discovery (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-protected-resource/mcp`, `/.well-known/oauth-authorization-server`), Dynamic Client Registration (`POST /oauth/register`), PKCE `S256` consent (`GET`/`POST /oauth/authorize`), token exchange/refresh (`POST /oauth/token`), and Bearer-authenticated `/mcp` (`mcp:read` for read/search/status tools; `mcp:sync` for `trigger_sync`).
 
 ---
 

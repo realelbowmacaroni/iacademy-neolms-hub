@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -26,6 +27,23 @@ func TestListEmbeddedMigrations(t *testing.T) {
 func TestNewPostgresRepoRejectsEmptyDSN(t *testing.T) {
 	if _, err := NewPostgresRepo(context.Background(), "   "); err == nil {
 		t.Fatalf("expected error for empty DATABASE_URL")
+	}
+}
+
+func TestEscapeILIKEPattern(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"CS101", "CS101"},
+		{"100%_complete", `100\%\_complete`},
+		{`path\to\file`, `path\\to\\file`},
+		{`\%_`, `\\\%\_`},
+	}
+	for _, tc := range cases {
+		if got := escapeILIKEPattern(tc.in); got != tc.want {
+			t.Fatalf("escapeILIKEPattern(%q) = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 }
 
@@ -290,6 +308,58 @@ func TestPostgresRepoIntegration(t *testing.T) {
 		missingUploadID, err := repo.GetDocumentNotionFileUploadID(ctx, "nonexistent-doc-id")
 		if err != nil || missingUploadID != "" {
 			t.Fatalf("GetDocumentNotionFileUploadID(missing) = (%q, %v), want (\"\", nil)", missingUploadID, err)
+		}
+	})
+
+	t.Run("QueryStoreReadAndSearch", func(t *testing.T) {
+		if err := repo.Ping(ctx); err != nil {
+			t.Fatalf("Ping: %v", err)
+		}
+		if c, err := repo.GetCourse(ctx, "test-c1"); err != nil || c.ID != "test-c1" {
+			t.Fatalf("GetCourse(test-c1) = (%+v, %v)", c, err)
+		}
+		if _, err := repo.GetCourse(ctx, "missing-course"); !errors.Is(err, ErrNotFound) || !errors.Is(err, model.ErrNotFound) {
+			t.Fatalf("GetCourse(missing) err = %v, want ErrNotFound", err)
+		}
+		if l, err := repo.GetLesson(ctx, "test-l1"); err != nil || l.ID != "test-l1" {
+			t.Fatalf("GetLesson(test-l1) = (%+v, %v)", l, err)
+		}
+		if _, err := repo.GetLesson(ctx, "missing-lesson"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetLesson(missing) err = %v, want ErrNotFound", err)
+		}
+		if s, err := repo.GetSection(ctx, "test-s1"); err != nil || s.ID != "test-s1" {
+			t.Fatalf("GetSection(test-s1) = (%+v, %v)", s, err)
+		}
+		if _, err := repo.GetSection(ctx, "missing-section"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetSection(missing) err = %v, want ErrNotFound", err)
+		}
+		if d, err := repo.GetDocument(ctx, "test-doc-1"); err != nil || d.ID != "test-doc-1" {
+			t.Fatalf("GetDocument(test-doc-1) = (%+v, %v)", d, err)
+		}
+		if _, err := repo.GetDocument(ctx, "missing-doc"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetDocument(missing) err = %v, want ErrNotFound", err)
+		}
+		if a, err := repo.GetAssessment(ctx, "test-a1"); err != nil || a.ID != "test-a1" {
+			t.Fatalf("GetAssessment(test-a1) = (%+v, %v)", a, err)
+		}
+		if _, err := repo.GetAssessment(ctx, "missing-assessment"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetAssessment(missing) err = %v, want ErrNotFound", err)
+		}
+
+		results, err := repo.Search(ctx, "CS101", 10)
+		if err != nil {
+			t.Fatalf("Search(CS101): %v", err)
+		}
+		if len(results.Courses) == 0 {
+			t.Fatalf("Search(CS101) returned no courses")
+		}
+
+		runs, err := repo.ListScrapeRuns(ctx, 5)
+		if err != nil {
+			t.Fatalf("ListScrapeRuns: %v", err)
+		}
+		if len(runs) == 0 {
+			t.Fatalf("ListScrapeRuns returned empty slice")
 		}
 	})
 }

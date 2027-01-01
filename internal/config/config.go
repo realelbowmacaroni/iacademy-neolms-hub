@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // DefaultNotionAPIBaseURL is the default Notion REST API base URL.
@@ -15,6 +16,15 @@ const DefaultNotionAPIBaseURL = "https://api.notion.com"
 // DefaultNotionMaxFileBytes is the default per-file upload cap (20 MiB) for
 // Notion's File Upload API before falling back to a metadata callout.
 const DefaultNotionMaxFileBytes int64 = 20 * 1024 * 1024
+
+// DefaultSyncInterval is the default interval between scheduled background syncs.
+const DefaultSyncInterval = 30 * time.Minute
+
+// DefaultMCPOAuthTokenTTL is the default lifetime for issued MCP OAuth access tokens.
+const DefaultMCPOAuthTokenTTL = time.Hour
+
+// DefaultMCPRateLimitRPM is the default per-client MCP rate limit (requests per minute).
+const DefaultMCPRateLimitRPM = 60
 
 // Config holds runtime configuration loaded from environment variables and an optional .env file.
 type Config struct {
@@ -47,6 +57,19 @@ type Config struct {
 
 	// Transport settings
 	HTTPAddr string
+
+	// Scheduler settings
+	SyncInterval  time.Duration
+	SyncOnStartup bool
+
+	// MCP + OAuth 2.1 + PKCE settings
+	MCPEnabled             bool
+	MCPPublicBaseURL       string
+	MCPOAuthIssuer         string
+	MCPOAuthApprovalSecret string
+	MCPOAuthSigningSecret  string
+	MCPOAuthTokenTTL       time.Duration
+	MCPRateLimitRPM        int
 }
 
 // Load reads an optional .env file (defaulting to ".env" if no path is passed)
@@ -74,6 +97,37 @@ func Load(envPaths ...string) (*Config, error) {
 	}
 
 	termMap, err := parseTermMapEnv("NOTION_TERM_MAP")
+	if err != nil {
+		return nil, err
+	}
+
+	syncInterval, err := parseNonNegativeDurationEnv("SYNC_INTERVAL", DefaultSyncInterval)
+	if err != nil {
+		return nil, err
+	}
+
+	syncOnStartup, err := parseBoolEnv("SYNC_ON_STARTUP", false)
+	if err != nil {
+		return nil, err
+	}
+
+	mcpPublicBaseURL := strings.TrimRight(strings.TrimSpace(os.Getenv("MCP_PUBLIC_BASE_URL")), "/")
+	mcpEnabled, err := parseBoolEnv("MCP_ENABLED", mcpPublicBaseURL != "")
+	if err != nil {
+		return nil, err
+	}
+
+	mcpOAuthIssuer := strings.TrimRight(strings.TrimSpace(os.Getenv("MCP_OAUTH_ISSUER")), "/")
+	if mcpOAuthIssuer == "" {
+		mcpOAuthIssuer = mcpPublicBaseURL
+	}
+
+	mcpOAuthTokenTTL, err := parsePositiveDurationEnv("MCP_OAUTH_TOKEN_TTL", DefaultMCPOAuthTokenTTL)
+	if err != nil {
+		return nil, err
+	}
+
+	mcpRateLimitRPM, err := parsePositiveIntEnv("MCP_RATE_LIMIT_RPM", DefaultMCPRateLimitRPM)
 	if err != nil {
 		return nil, err
 	}
@@ -114,6 +168,17 @@ func Load(envPaths ...string) (*Config, error) {
 		NotionFallbackBaseURL:    strings.TrimRight(strings.TrimSpace(os.Getenv("NOTION_FALLBACK_BASE_URL")), "/"),
 
 		HTTPAddr: envOrDefault("HTTP_ADDR", "127.0.0.1:3031"),
+
+		SyncInterval:  syncInterval,
+		SyncOnStartup: syncOnStartup,
+
+		MCPEnabled:             mcpEnabled,
+		MCPPublicBaseURL:       mcpPublicBaseURL,
+		MCPOAuthIssuer:         mcpOAuthIssuer,
+		MCPOAuthApprovalSecret: strings.TrimSpace(os.Getenv("MCP_OAUTH_APPROVAL_SECRET")),
+		MCPOAuthSigningSecret:  strings.TrimSpace(os.Getenv("MCP_OAUTH_SIGNING_SECRET")),
+		MCPOAuthTokenTTL:       mcpOAuthTokenTTL,
+		MCPRateLimitRPM:        mcpRateLimitRPM,
 	}
 
 	return cfg, nil
@@ -142,6 +207,7 @@ func (c *Config) ValidateFor(subcommand string) error {
 	case "serve":
 		require("NEO_BASE_URL", c.NEOBaseURL)
 		require("AUTH_FILE", c.AuthFile)
+		require("DATABASE_URL", c.DatabaseURL)
 		require("PDF_DIR", c.PDFDir)
 		require("HTTP_ADDR", c.HTTPAddr)
 	default:
@@ -156,6 +222,40 @@ func (c *Config) ValidateFor(subcommand string) error {
 		if err := c.ValidateNotionSink(); err != nil {
 			return err
 		}
+	}
+	if subcommand == "serve" {
+		if c.SyncInterval < 0 {
+			return fmt.Errorf("SYNC_INTERVAL must be non-negative, got %s", c.SyncInterval)
+		}
+		if err := c.ValidateMCP(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ValidateMCP validates MCP and OAuth 2.1 + PKCE settings when MCP_ENABLED is true.
+func (c *Config) ValidateMCP() error {
+	if !c.MCPEnabled {
+		return nil
+	}
+	var missing []string
+	require := func(name, val string) {
+		if strings.TrimSpace(val) == "" {
+			missing = append(missing, name)
+		}
+	}
+	require("MCP_PUBLIC_BASE_URL", c.MCPPublicBaseURL)
+	require("MCP_OAUTH_APPROVAL_SECRET", c.MCPOAuthApprovalSecret)
+	require("MCP_OAUTH_SIGNING_SECRET", c.MCPOAuthSigningSecret)
+	if len(missing) > 0 {
+		return fmt.Errorf("missing required MCP config when MCP_ENABLED=true: %s", strings.Join(missing, ", "))
+	}
+	if c.MCPOAuthTokenTTL <= 0 {
+		return fmt.Errorf("MCP_OAUTH_TOKEN_TTL must be positive, got %s", c.MCPOAuthTokenTTL)
+	}
+	if c.MCPRateLimitRPM <= 0 {
+		return fmt.Errorf("MCP_RATE_LIMIT_RPM must be positive, got %d", c.MCPRateLimitRPM)
 	}
 	return nil
 }
@@ -235,6 +335,42 @@ func parsePositiveInt64Env(key string, fallback int64) (int64, error) {
 		return 0, fmt.Errorf("invalid positive integer for %s=%q", key, raw)
 	}
 	return v, nil
+}
+
+func parsePositiveIntEnv(key string, fallback int) (int, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v <= 0 {
+		return 0, fmt.Errorf("invalid positive integer for %s=%q", key, raw)
+	}
+	return v, nil
+}
+
+func parseNonNegativeDurationEnv(key string, fallback time.Duration) (time.Duration, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("invalid non-negative duration for %s=%q", key, raw)
+	}
+	return d, nil
+}
+
+func parsePositiveDurationEnv(key string, fallback time.Duration) (time.Duration, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("invalid positive duration for %s=%q", key, raw)
+	}
+	return d, nil
 }
 
 func parseCSVEnv(key string) []string {

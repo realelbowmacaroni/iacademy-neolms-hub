@@ -6,6 +6,8 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"syscall"
@@ -263,8 +265,63 @@ func runServe(ctx context.Context, args []string) error {
 		return err
 	}
 
-	log.Printf("serve configured on %s (transport & scheduler wiring pending)", cfg.HTTPAddr)
-	return errors.New("serve transport not yet wired")
+	repo, err := repository.NewPostgresRepo(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return fmt.Errorf("connect postgres: %w", err)
+	}
+	defer repo.Close()
+
+	if err := repo.Migrate(ctx); err != nil {
+		return fmt.Errorf("migrate postgres: %w", err)
+	}
+
+	blobStore, err := repository.NewLocalBlobStore(cfg.PDFDir)
+	if err != nil {
+		return fmt.Errorf("init blob store: %w", err)
+	}
+
+	s, err := scraper.NewChromeScraper(cfg)
+	if err != nil {
+		return fmt.Errorf("init scraper: %w", err)
+	}
+	s.SetBlobStore(blobStore)
+
+	syncSvc, err := service.NewSyncService(s, model.NewDiffEngine())
+	if err != nil {
+		return fmt.Errorf("init sync service: %w", err)
+	}
+	syncSvc.SetStore(repo)
+
+	syncSink, err := buildSyncSink(cfg, repo, blobStore)
+	if err != nil {
+		return fmt.Errorf("init sync sink: %w", err)
+	}
+	syncSvc.SetSink(syncSink)
+
+	querySvc, err := service.NewQueryService(repo, blobStore)
+	if err != nil {
+		return fmt.Errorf("init query service: %w", err)
+	}
+
+	scheduler, err := service.NewScheduler(syncSvc, service.SchedulerOptions{
+		Interval:      cfg.SyncInterval,
+		SyncOnStartup: cfg.SyncOnStartup,
+		Logf:          log.Printf,
+	})
+	if err != nil {
+		return fmt.Errorf("init scheduler: %w", err)
+	}
+
+	logger := slog.Default()
+	handler, err := buildServeHandler(cfg, querySvc, syncSvc, scheduler, logger)
+	if err != nil {
+		return fmt.Errorf("init http handler: %w", err)
+	}
+
+	return serveLoop(ctx, cfg.HTTPAddr, handler, scheduler, defaultServeShutdownTimeout, func(addr net.Addr) {
+		log.Printf("neolms serve listening on %s (mcp=%t, sync_interval=%s, sync_on_startup=%t, sink=%s)",
+			addr.String(), cfg.MCPEnabled, cfg.SyncInterval, cfg.SyncOnStartup, syncSink.Name())
+	})
 }
 
 // newScraper constructs the configured Scraper backend.
