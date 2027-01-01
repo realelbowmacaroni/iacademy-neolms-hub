@@ -3,6 +3,8 @@
 .env.*
 !.env.example
 auth.json
+deploy/cloudflared/config.yml
+deploy/cloudflared/*.json
 
 # Runtime data, scraped artifacts, and local databases
 data/
