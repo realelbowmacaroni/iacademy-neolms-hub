@@ -330,6 +330,62 @@ func TestBuildServeHandlerMCPEnabled(t *testing.T) {
 	}
 }
 
+func TestBuildServeHandlerMCPTrustProxyHeadersWiring(t *testing.T) {
+	newHandler := func(trustProxy bool) http.Handler {
+		t.Helper()
+		querySvc, sched, logger := newTestServeDeps(t)
+		cfg := &config.Config{
+			HTTPAddr:               "127.0.0.1:3031",
+			MCPEnabled:             true,
+			MCPPublicBaseURL:       "https://mcp.example.com",
+			MCPOAuthIssuer:         "https://mcp.example.com",
+			MCPOAuthApprovalSecret: "test-approval-secret",
+			MCPOAuthSigningSecret:  "test-signing-secret",
+			MCPOAuthTokenTTL:       time.Hour,
+			MCPRateLimitRPM:        1,
+			MCPTrustProxyHeaders:   trustProxy,
+		}
+		h, err := buildServeHandler(cfg, querySvc, nil, sched, logger)
+		if err != nil {
+			t.Fatalf("buildServeHandler(trustProxy=%v): %v", trustProxy, err)
+		}
+		return h
+	}
+
+	doRegister := func(h http.Handler, cfIP string) int {
+		req := httptest.NewRequest(http.MethodPost, "/oauth/register", strings.NewReader(`{"client_name":"test-client","redirect_uris":["https://claude.ai/api/mcp/auth_callback"]}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = "127.0.0.1:45678"
+		req.Header.Set("CF-Connecting-IP", cfIP)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	// When MCPTrustProxyHeaders=true, distinct CF-Connecting-IP clients behind
+	// the same loopback RemoteAddr get separate rate-limit buckets.
+	trusted := newHandler(true)
+	if code := doRegister(trusted, "198.51.100.10"); code != http.StatusCreated {
+		t.Fatalf("trusted client 1 #1 = %d, want 201", code)
+	}
+	if code := doRegister(trusted, "198.51.100.10"); code != http.StatusTooManyRequests {
+		t.Fatalf("trusted client 1 #2 = %d, want 429", code)
+	}
+	if code := doRegister(trusted, "198.51.100.20"); code != http.StatusCreated {
+		t.Fatalf("trusted client 2 #1 = %d, want 201", code)
+	}
+
+	// When MCPTrustProxyHeaders=false, spoofed CF-Connecting-IP is ignored and
+	// both requests share the 127.0.0.1 RemoteAddr bucket.
+	untrusted := newHandler(false)
+	if code := doRegister(untrusted, "198.51.100.10"); code != http.StatusCreated {
+		t.Fatalf("untrusted req #1 = %d, want 201", code)
+	}
+	if code := doRegister(untrusted, "198.51.100.20"); code != http.StatusTooManyRequests {
+		t.Fatalf("untrusted req #2 (spoofed CF-Connecting-IP) = %d, want 429", code)
+	}
+}
+
 // memorySyncQueryStore is a thread-safe in-memory SyncStore + QueryStore used
 // to test concurrent sync locking, cache preservation on scrape failure, and
 // safe shutdown before closing the database.

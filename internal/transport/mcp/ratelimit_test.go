@@ -117,3 +117,186 @@ func TestRateLimiterHTTP429OnMCPAndOAuth(t *testing.T) {
 		}
 	}
 }
+
+func TestExtractClientIPPriorityAndTrustToggle(t *testing.T) {
+	cases := []struct {
+		name       string
+		trustProxy bool
+		remoteAddr string
+		headers    map[string]string
+		want       string
+	}{
+		{
+			name:       "trust_true_prefers_cf_connecting_ip",
+			trustProxy: true,
+			remoteAddr: "127.0.0.1:41234",
+			headers: map[string]string{
+				"CF-Connecting-IP": "198.51.100.42",
+				"X-Forwarded-For":  "203.0.113.7, 10.0.0.1",
+				"X-Real-IP":        "192.0.2.9",
+			},
+			want: "198.51.100.42",
+		},
+		{
+			name:       "trust_true_cf_ipv6",
+			trustProxy: true,
+			remoteAddr: "127.0.0.1:41234",
+			headers: map[string]string{
+				"CF-Connecting-IP": " 2001:db8::1 ",
+			},
+			want: "2001:db8::1",
+		},
+		{
+			name:       "trust_true_invalid_cf_falls_back_to_xff",
+			trustProxy: true,
+			remoteAddr: "127.0.0.1:41234",
+			headers: map[string]string{
+				"CF-Connecting-IP": "not-an-ip",
+				"X-Forwarded-For":  "garbage, 203.0.113.7, 10.0.0.1",
+				"X-Real-IP":        "192.0.2.9",
+			},
+			want: "203.0.113.7",
+		},
+		{
+			name:       "trust_true_absent_cf_falls_back_to_xff_first_valid",
+			trustProxy: true,
+			remoteAddr: "127.0.0.1:41234",
+			headers: map[string]string{
+				"X-Forwarded-For": "203.0.113.8, 10.0.0.1",
+				"X-Real-IP":       "192.0.2.9",
+			},
+			want: "203.0.113.8",
+		},
+		{
+			name:       "trust_true_invalid_cf_and_xff_falls_back_to_x_real_ip",
+			trustProxy: true,
+			remoteAddr: "127.0.0.1:41234",
+			headers: map[string]string{
+				"CF-Connecting-IP": "spoofed-host",
+				"X-Forwarded-For":  "bad1, bad2",
+				"X-Real-IP":        "192.0.2.9",
+			},
+			want: "192.0.2.9",
+		},
+		{
+			name:       "trust_true_all_proxy_headers_invalid_or_absent_falls_back_to_remote_addr",
+			trustProxy: true,
+			remoteAddr: "192.0.2.55:50000",
+			headers: map[string]string{
+				"CF-Connecting-IP": "invalid",
+				"X-Forwarded-For":  "also-invalid",
+				"X-Real-IP":        "nope",
+			},
+			want: "192.0.2.55",
+		},
+		{
+			name:       "trust_false_ignores_all_proxy_headers",
+			trustProxy: false,
+			remoteAddr: "127.0.0.1:41234",
+			headers: map[string]string{
+				"CF-Connecting-IP": "198.51.100.42",
+				"X-Forwarded-For":  "203.0.113.7",
+				"X-Real-IP":        "192.0.2.9",
+			},
+			want: "127.0.0.1",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/oauth/register", nil)
+			req.RemoteAddr = tc.remoteAddr
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+			if got := extractClientIP(req, tc.trustProxy); got != tc.want {
+				t.Fatalf("extractClientIP(trust=%v) = %q, want %q", tc.trustProxy, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRateLimiterTrustProxyHeadersCFConnectingIPBuckets(t *testing.T) {
+	srv, _ := newTestServer(t, func(cfg *Config) {
+		cfg.RateLimitRPM = 60
+		cfg.RateLimitBurst = 1
+		cfg.TrustProxyHeaders = true
+	})
+
+	doRegister := func(cfIP, xff, xri string) int {
+		req := httptest.NewRequest(http.MethodPost, "/oauth/register", strings.NewReader(`{"redirect_uris":["https://client.example.com/cb"]}`))
+		// All requests arrive from the same local cloudflared tunnel loopback address.
+		req.RemoteAddr = "127.0.0.1:45000"
+		if cfIP != "" {
+			req.Header.Set("CF-Connecting-IP", cfIP)
+		}
+		if xff != "" {
+			req.Header.Set("X-Forwarded-For", xff)
+		}
+		if xri != "" {
+			req.Header.Set("X-Real-IP", xri)
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	// Client A consumes its burst of 1, then gets 429.
+	if code := doRegister("198.51.100.1", "", ""); code != http.StatusCreated {
+		t.Fatalf("client A #1 status = %d, want 201", code)
+	}
+	if code := doRegister("198.51.100.1", "", ""); code != http.StatusTooManyRequests {
+		t.Fatalf("client A #2 status = %d, want 429", code)
+	}
+
+	// Client B over the same RemoteAddr gets its own bucket via CF-Connecting-IP.
+	if code := doRegister("198.51.100.2", "", ""); code != http.StatusCreated {
+		t.Fatalf("client B #1 status = %d, want 201", code)
+	}
+
+	// Fallback to X-Forwarded-For when CF-Connecting-IP is invalid.
+	if code := doRegister("not-an-ip", "203.0.113.10, 10.0.0.1", ""); code != http.StatusCreated {
+		t.Fatalf("XFF fallback #1 status = %d, want 201", code)
+	}
+	if code := doRegister("not-an-ip", "203.0.113.10, 10.0.0.1", ""); code != http.StatusTooManyRequests {
+		t.Fatalf("XFF fallback #2 status = %d, want 429", code)
+	}
+
+	// Fallback to X-Real-IP when CF-Connecting-IP and X-Forwarded-For are absent.
+	if code := doRegister("", "", "192.0.2.77"); code != http.StatusCreated {
+		t.Fatalf("X-Real-IP fallback #1 status = %d, want 201", code)
+	}
+	if code := doRegister("", "", "192.0.2.77"); code != http.StatusTooManyRequests {
+		t.Fatalf("X-Real-IP fallback #2 status = %d, want 429", code)
+	}
+}
+
+func TestRateLimiterIgnoresSpoofedProxyHeadersWhenUntrusted(t *testing.T) {
+	srv, _ := newTestServer(t, func(cfg *Config) {
+		cfg.RateLimitRPM = 60
+		cfg.RateLimitBurst = 1
+		cfg.TrustProxyHeaders = false
+	})
+
+	req1 := httptest.NewRequest(http.MethodPost, "/oauth/register", strings.NewReader(`{"redirect_uris":["https://client.example.com/cb"]}`))
+	req1.RemoteAddr = "203.0.113.50:40001"
+	req1.Header.Set("CF-Connecting-IP", "198.51.100.1")
+	req1.Header.Set("X-Forwarded-For", "198.51.100.1")
+	rec1 := httptest.NewRecorder()
+	srv.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusCreated {
+		t.Fatalf("req1 status = %d, want 201", rec1.Code)
+	}
+
+	// Rotating spoofed CF-Connecting-IP and X-Forwarded-For must NOT bypass the RemoteAddr bucket.
+	req2 := httptest.NewRequest(http.MethodPost, "/oauth/register", strings.NewReader(`{"redirect_uris":["https://client.example.com/cb"]}`))
+	req2.RemoteAddr = "203.0.113.50:40002"
+	req2.Header.Set("CF-Connecting-IP", "198.51.100.2")
+	req2.Header.Set("X-Forwarded-For", "198.51.100.3")
+	req2.Header.Set("X-Real-IP", "198.51.100.4")
+	rec2 := httptest.NewRecorder()
+	srv.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusTooManyRequests {
+		t.Fatalf("req2 with spoofed proxy headers status = %d, want 429", rec2.Code)
+	}
+}

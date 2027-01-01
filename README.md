@@ -94,7 +94,7 @@ iacademy-neolms-hub/
 - [x] **Block 4 — PostgreSQL cache:** Docker Compose + Postgres 16, SQL migrations, `PostgresRepo` (`pgxpool`), `scrape_runs` audit log.
 - [x] **Block 5 — Notion `StudyHubNotionSink`:** Non-destructive sync (`learning topics`, `school planner`, `notes`), `template_id` auto-creation, Notion File Upload API.
 - [x] **Block 6 — Scheduler, HTTP API & `/mcp`:** Cron + mutex orchestration, Tailscale internal API, `/mcp` Streamable HTTP with OAuth 2.1 + PKCE + rate limiting.
-- [ ] **Block 7 — Proxmox VM deployment:** Multi-stage Docker image (Go + Chromium), GitHub Actions → GHCR → ephemeral Tailscale SSH deploy, `cloudflared` ingress (`/mcp` only).
+- [ ] **Block 7 — Proxmox VM deployment:** Multi-stage Docker image (Go + Chromium), Docker Compose, GitHub Actions CI/CD → GHCR → ephemeral Tailscale SSH deploy, fail-closed `cloudflared` ingress (`/mcp` only), and deployment runbook ready; pending Proxmox VM cutover & pre-production real AI client verification.
 
 ---
 
@@ -163,6 +163,7 @@ go test -race ./...
 
 ## Documentation
 
+- [Proxmox VM Deployment Runbook](docs/deployment.md)
 - [ADR 0001: Go Rewrite Architecture and System Design](docs/decisions/0001-go-rewrite-architecture.md)
 - [Open Engineering Decisions](docs/open_decisions.md)
 - Legacy JS prototype: git tag `v0-js-archive`

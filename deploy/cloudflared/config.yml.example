@@ -1,0 +1,49 @@
+# Fail-closed Cloudflare Tunnel ingress configuration for iACADEMY NEO LMS Hub.
+#
+# Copy this file to deploy/cloudflared/config.yml (gitignored), place your
+# tunnel credentials JSON at deploy/cloudflared/credentials.json (gitignored),
+# and replace <YOUR_TUNNEL_ID> and mcp.example.com with your actual values.
+#
+# This template is for locally-managed tunnels (no TUNNEL_TOKEN). Remotely-managed
+# token-based tunnels configure ingress in the Cloudflare dashboard and ignore --config.
+#
+# Security model:
+#   - ONLY the 7 public MCP & OAuth 2.1 endpoints are routed to neolms:3031.
+#   - Every other route (/healthz, /status, /refresh, /api/v1/*) falls through
+#     to the catch-all http_status:404 rule and remains reachable only over
+#     localhost or your private Tailscale interface.
+
+tunnel: <YOUR_TUNNEL_ID>
+credentials-file: /etc/cloudflared/credentials.json
+
+ingress:
+  - hostname: mcp.example.com
+    path: ^/mcp$
+    service: http://neolms:3031
+
+  - hostname: mcp.example.com
+    path: ^/\.well-known/oauth-protected-resource$
+    service: http://neolms:3031
+
+  - hostname: mcp.example.com
+    path: ^/\.well-known/oauth-protected-resource/mcp$
+    service: http://neolms:3031
+
+  - hostname: mcp.example.com
+    path: ^/\.well-known/oauth-authorization-server$
+    service: http://neolms:3031
+
+  - hostname: mcp.example.com
+    path: ^/oauth/register$
+    service: http://neolms:3031
+
+  - hostname: mcp.example.com
+    path: ^/oauth/authorize$
+    service: http://neolms:3031
+
+  - hostname: mcp.example.com
+    path: ^/oauth/token$
+    service: http://neolms:3031
+
+  # Fail-closed catch-all: block /healthz, /status, /refresh, /api/v1/*, etc.
+  - service: http_status:404

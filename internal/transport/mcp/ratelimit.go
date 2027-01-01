@@ -5,6 +5,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,7 +31,8 @@ type RateLimiterConfig struct {
 	CleanupInterval time.Duration
 	// MaxEntries bounds the in-memory bucket map size. Defaults to 10000.
 	MaxEntries int
-	// TrustProxyHeaders controls whether X-Forwarded-For / X-Real-IP are inspected for client IP.
+	// TrustProxyHeaders controls whether CF-Connecting-IP / X-Forwarded-For / X-Real-IP
+	// are inspected for client IP. When false, all proxy headers are ignored.
 	TrustProxyHeaders bool
 	// Now optionally overrides time.Now for deterministic testing.
 	Now func() time.Time
@@ -220,16 +222,18 @@ func (rl *RateLimiter) keyForRequest(r *http.Request) string {
 
 func extractClientIP(r *http.Request, trustProxy bool) string {
 	if trustProxy {
+		if ip, ok := parseValidIP(r.Header.Get("CF-Connecting-IP")); ok {
+			return ip
+		}
 		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-			if idx := strings.IndexByte(xff, ','); idx >= 0 {
-				xff = xff[:idx]
-			}
-			if ip := strings.TrimSpace(xff); ip != "" {
-				return ip
+			for _, part := range strings.Split(xff, ",") {
+				if ip, ok := parseValidIP(part); ok {
+					return ip
+				}
 			}
 		}
-		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-			return xri
+		if ip, ok := parseValidIP(r.Header.Get("X-Real-IP")); ok {
+			return ip
 		}
 	}
 	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
@@ -240,4 +244,16 @@ func extractClientIP(r *http.Request, trustProxy bool) string {
 		return r.RemoteAddr
 	}
 	return "unknown"
+}
+
+func parseValidIP(raw string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", false
+	}
+	addr, err := netip.ParseAddr(raw)
+	if err != nil {
+		return "", false
+	}
+	return addr.String(), true
 }

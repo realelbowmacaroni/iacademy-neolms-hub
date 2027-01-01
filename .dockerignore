@@ -1,13 +1,29 @@
-node_modules/
-npm-debug.log
-.git/
+# Version control & local secrets
+.git
 .gitignore
 .env
+.env.*
 auth.json
+deploy/cloudflared/config.yml
+deploy/cloudflared/*.json
+
+# Runtime data & local artifacts
+data/
 output/
-packages/core/data/
+bin/
+tmp/
 *.db
-playwright-report/
-test-results/
-.DS_Store
 *.log
+.DS_Store
+
+# Go build & test outputs
+*.test
+*.out
+coverage.html
+
+# Editor, graph, and docs not needed in build context
+.vscode/
+graphify-out/
+.graphify/
+docs/
+README.md
