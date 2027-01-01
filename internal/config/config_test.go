@@ -21,6 +21,7 @@ func clearAllOptionalEnv(t *testing.T) {
 		"MCP_OAUTH_SIGNING_SECRET",
 		"MCP_OAUTH_TOKEN_TTL",
 		"MCP_RATE_LIMIT_RPM",
+		"MCP_TRUST_PROXY_HEADERS",
 	} {
 		t.Setenv(key, "")
 	}
@@ -180,6 +181,9 @@ func TestLoadSchedulerAndMCPDefaults(t *testing.T) {
 	if cfg.MCPRateLimitRPM != DefaultMCPRateLimitRPM {
 		t.Fatalf("MCPRateLimitRPM = %d, want %d", cfg.MCPRateLimitRPM, DefaultMCPRateLimitRPM)
 	}
+	if cfg.MCPTrustProxyHeaders {
+		t.Fatalf("MCPTrustProxyHeaders = true, want false")
+	}
 }
 
 func TestLoadSchedulerAndMCPOverrides(t *testing.T) {
@@ -192,6 +196,7 @@ func TestLoadSchedulerAndMCPOverrides(t *testing.T) {
 	t.Setenv("MCP_OAUTH_SIGNING_SECRET", "signing-secret")
 	t.Setenv("MCP_OAUTH_TOKEN_TTL", "2h")
 	t.Setenv("MCP_RATE_LIMIT_RPM", "120")
+	t.Setenv("MCP_TRUST_PROXY_HEADERS", "true")
 
 	cfg, err := Load(filepath.Join(t.TempDir(), "nonexistent.env"))
 	if err != nil {
@@ -217,6 +222,9 @@ func TestLoadSchedulerAndMCPOverrides(t *testing.T) {
 	}
 	if cfg.MCPRateLimitRPM != 120 {
 		t.Fatalf("MCPRateLimitRPM = %d, want 120", cfg.MCPRateLimitRPM)
+	}
+	if !cfg.MCPTrustProxyHeaders {
+		t.Fatalf("MCPTrustProxyHeaders = false, want true")
 	}
 	if err := cfg.ValidateFor("serve"); err != nil {
 		t.Fatalf("ValidateFor(serve) failed: %v", err)
@@ -290,6 +298,7 @@ func TestLoadRejectsInvalidSchedulerAndMCPEnv(t *testing.T) {
 		{"MCP_OAUTH_TOKEN_TTL", "-1h"},
 		{"MCP_RATE_LIMIT_RPM", "0"},
 		{"MCP_RATE_LIMIT_RPM", "-10"},
+		{"MCP_TRUST_PROXY_HEADERS", "not-a-bool"},
 	}
 
 	for _, tc := range cases {

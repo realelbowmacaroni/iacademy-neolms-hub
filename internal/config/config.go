@@ -70,6 +70,7 @@ type Config struct {
 	MCPOAuthSigningSecret  string
 	MCPOAuthTokenTTL       time.Duration
 	MCPRateLimitRPM        int
+	MCPTrustProxyHeaders   bool
 }
 
 // Load reads an optional .env file (defaulting to ".env" if no path is passed)
@@ -132,6 +133,11 @@ func Load(envPaths ...string) (*Config, error) {
 		return nil, err
 	}
 
+	mcpTrustProxyHeaders, err := parseBoolEnv("MCP_TRUST_PROXY_HEADERS", false)
+	if err != nil {
+		return nil, err
+	}
+
 	notionToken := strings.TrimSpace(os.Getenv("NOTION_TOKEN"))
 	sinkType := strings.ToLower(strings.TrimSpace(os.Getenv("SINK_TYPE")))
 	if sinkType == "" {
@@ -179,6 +185,7 @@ func Load(envPaths ...string) (*Config, error) {
 		MCPOAuthSigningSecret:  strings.TrimSpace(os.Getenv("MCP_OAUTH_SIGNING_SECRET")),
 		MCPOAuthTokenTTL:       mcpOAuthTokenTTL,
 		MCPRateLimitRPM:        mcpRateLimitRPM,
+		MCPTrustProxyHeaders:   mcpTrustProxyHeaders,
 	}
 
 	return cfg, nil
